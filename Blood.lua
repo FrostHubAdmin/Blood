@@ -1,8 +1,11 @@
 local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
+local environment = getgenv and getgenv() or _G
+if type(environment.BloodUnload) == "function" then pcall(environment.BloodUnload) end
 
+-- Blood 2.0 - expanded targeting, overlays and sound cues
 -- language: Luau, file: Blood.lua, target: Roblox executor (Fluent UI)
 -- Blood — Rosiege legit suite: aim v2, recoil, config, external ESP, sound ESP.
--- Fluent must be loaded before this file; vendor it inline for a self-contained build.
+-- Fluent is loaded above. Game-specific weapon/raycast systems may need adapters.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -11,6 +14,7 @@ local Workspace = game:GetService("Workspace")
 local CoreGui = game:GetService("CoreGui")
 local SoundService = game:GetService("SoundService")
 local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
 local Camera = Workspace.CurrentCamera
 local LocalPlayer = Players.LocalPlayer
 
@@ -72,6 +76,12 @@ local DefaultConfig = {
     AimBone = "Head", AimWallCheck = true, AimTeamCheck = true,
     AimIgnoreFriends = true, AimPrediction = true, AimBulletSpeed = 0,
     AimUseRCS = true, AimRCSStrength = 0.65,
+    AimSensitivity = 1, AimPriority = "Crosshair", AimOrigin = "Screen center",
+    AimShowFOV = true, AimShowTarget = true, AimFOVColor = Color3.fromRGB(190, 35, 50),
+    AimSkipForcefield = true, AimMaxLead = 0.35,
+    SilentKeyMode = "Always", SilentWallCheck = true,
+    SilentTeamCheck = true, SilentIgnoreFriends = true, SilentMaxDistance = 400,
+    SilentShowFOV = false,
     SilentEnabled = false, SilentKey = Enum.KeyCode.Q, SilentFOV = 120,
     SilentHitChance = 100, SilentBone = "Head", SilentFirstPersonOnly = true,
     RecoilMultiplier = 1.0,
@@ -79,21 +89,56 @@ local DefaultConfig = {
     EspBox = true, EspName = true, EspHealth = true, EspDistance = true,
     EspChams = false, EspChamsColor = Color3.fromRGB(190, 22, 28),
     EspChamsTransparency = 0.55, EspTeamCheck = true,
+    EspTracers = false, EspTracerOrigin = "Bottom", EspHealthBar = true,
+    EspMaxDistance = 1000, EspVisibleOnly = false, EspVisibilityColors = true,
+    EspVisibleColor = Color3.fromRGB(80, 220, 130), EspDisplayName = false,
+    EspTextSize = 14, EspTargetColor = Color3.fromRGB(255, 205, 65),
+    EspHighlightTarget = true,
     SoundEspEnabled = false, SoundEspMaxDist = 300,
+    SoundEspReplay = false, SoundEspLifetime = 1.5, SoundEspCooldown = 0.2,
     SoundEspVolume = 1.5, SoundEspPitch = 1.0,
     ThemeName = "Blood",
 }
 local Config = table.clone(DefaultConfig)
+local ConfigName = "default"
+local syncOptions = function() end
+local running = true
+local connections = {}
+local function connect(signal, callback)
+    local c = signal:Connect(callback)
+    table.insert(connections, c)
+    return c
+end
+local function notify(message)
+    Fluent:Notify({Title="Blood 2.0", Content=tostring(message), Duration=4})
+end
+local function keyName(key)
+    if key == Enum.UserInputType.MouseButton1 then return "MB1" end
+    if key == Enum.UserInputType.MouseButton2 then return "MB2" end
+    return key.Name
+end
+local function keyDown(key)
+    if key.EnumType == Enum.UserInputType then return UserInputService:IsMouseButtonPressed(key) end
+    return UserInputService:IsKeyDown(key)
+end
+local function origin()
+    if Config.AimOrigin == "Mouse" then
+        return UserInputService:GetMouseLocation() - GuiService:GetGuiInset()
+    end
+    return Camera.ViewportSize * 0.5
+end
 
 -- ============================================================
 -- CONFIG SYSTEM
 -- ============================================================
 local ConfigFolder = "BloodConfigs"
 local function ensureFolder()
-    if makefolder and not isfolder(ConfigFolder) then makefolder(ConfigFolder) end
+    if makefolder and isfolder and not isfolder(ConfigFolder) then makefolder(ConfigFolder) end
 end
 
 local function saveConfig(name)
+    if type(name) ~= "string" or not name:match("^[%w_-]+$") then notify("Use letters, numbers, _ or - for config names."); return end
+    if not writefile then notify("Config saving is unavailable in this environment."); return end
     ensureFolder()
     local data = {}
     for k, v in pairs(Config) do
@@ -105,24 +150,31 @@ local function saveConfig(name)
             data[k] = v
         end
     end
-    pcall(writefile, ConfigFolder .. "/" .. name .. ".json", HttpService:JSONEncode(data))
+    local ok, err = pcall(writefile, ConfigFolder .. "/" .. name .. ".json", HttpService:JSONEncode(data))
+    notify(ok and "Saved " .. name or err)
 end
 
 local function loadConfig(name)
+    if type(name) ~= "string" or not name:match("^[%w_-]+$") then return false end
     local path = ConfigFolder .. "/" .. name .. ".json"
-    if not (isfile and isfile(path)) then return false end
+    if not (isfile and readfile and isfile(path)) then return false end
     local ok, decoded = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
     if not ok or type(decoded) ~= "table" then return false end
     for k, v in pairs(decoded) do
+        if DefaultConfig[k] == nil then continue end
         if type(v) == "table" and v.__enum then
-            local enumType = Enum[v.enumType]
-            if enumType then Config[k] = enumType[v.name] end
+            pcall(function()
+                local enumType = Enum[v.enumType:gsub("^Enum%.", "")]
+                local item = enumType[v.name]
+                if item.EnumType == Enum.KeyCode or item.EnumType == Enum.UserInputType then Config[k] = item end
+            end)
         elseif type(v) == "table" and v.__color then
             Config[k] = Color3.new(v.r, v.g, v.b)
-        else
+        elseif typeof(v) == typeof(DefaultConfig[k]) and (type(v) ~= "number" or (v == v and math.abs(v) < 1e9)) then
             Config[k] = v
         end
     end
+    syncOptions()
     return true
 end
 
@@ -135,6 +187,7 @@ local function listConfigs()
             if name then table.insert(out, name) end
         end
     end
+    table.sort(out)
     return out
 end
 
@@ -155,26 +208,51 @@ local function randPhase() return {math.random()*6.283, math.random()*6.283, mat
 local function noise(t, ph)
     return math.sin(t*7.13+ph[1])*0.55 + math.sin(t*13.71+ph[2])*0.30 + math.sin(t*23.17+ph[3])*0.15
 end
+local friends = {}
+local function isFriend(player)
+    local entry = friends[player]
+    if entry then return entry.value end
+    entry = {value=false}; friends[player] = entry
+    task.spawn(function()
+        local ok, value = pcall(function() return LocalPlayer:IsFriendsWith(player.UserId) end)
+        if ok then entry.value = value end
+    end)
+    return false
+end
 
 local function getAimPart(char)
+    if Config.AimBone == "Nearest" then
+        local best, distance
+        for _, name in ipairs({"Head", "UpperTorso", "Torso", "HumanoidRootPart"}) do
+            local part = char:FindFirstChild(name)
+            if part and part:IsA("BasePart") then
+                local point, on = Camera:WorldToViewportPoint(part.Position)
+                local d = (Vector2.new(point.X, point.Y) - origin()).Magnitude
+                if on and (not distance or d < distance) then best, distance = part, d end
+            end
+        end
+        return best
+    end
     return char:FindFirstChild(Config.AimBone) or char:FindFirstChild("Head")
         or char:FindFirstChild("HumanoidRootPart")
 end
 
-local function isValid(p, char, part)
+local function isValid(p, char, part, silent)
     if p == LocalPlayer or not char or not part then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum or hum.Health <= 0 then return false end
-    if Config.AimTeamCheck and p.Team and LocalPlayer.Team and p.Team == LocalPlayer.Team then return false end
-    if Config.AimIgnoreFriends then
-        local ok, f = pcall(function() return p:IsFriendsWith(LocalPlayer.UserId) end)
-        if ok and f then return false end
+    if Config.AimSkipForcefield and char:FindFirstChildOfClass("ForceField") then return false end
+    local teamCheck = Config.AimTeamCheck
+    local ignoreFriends = Config.AimIgnoreFriends
+    if silent then teamCheck = Config.SilentTeamCheck; ignoreFriends = Config.SilentIgnoreFriends end
+    if teamCheck and p.Team and LocalPlayer.Team and p.Team == LocalPlayer.Team then return false end
+    if ignoreFriends then
+        if isFriend(p) then return false end
     end
     return true
 end
 
 local function visible(char, part)
-    if not Config.AimWallCheck then return true end
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = { LocalPlayer.Character, char }
@@ -183,12 +261,12 @@ end
 
 local function selectTarget()
     local vp = Camera.ViewportSize
-    local c = Vector2.new(vp.X*0.5, vp.Y*0.5)
+    local c = origin()
     local best, bestScore, bestPart
     for _, p in ipairs(Players:GetPlayers()) do
         local char = p.Character
         local part = char and getAimPart(char)
-        if isValid(p, char, part) and visible(char, part) then
+        if isValid(p, char, part) and (not Config.AimWallCheck or visible(char, part)) then
             local dist3 = (part.Position - Camera.CFrame.Position).Magnitude
             if dist3 <= Config.AimMaxDistance then
                 local sp, on = Camera:WorldToViewportPoint(part.Position)
@@ -198,10 +276,12 @@ local function selectTarget()
                         or (Vector2.new(sp.X, sp.Y)-c).Magnitude
                     if d <= Config.AimFOV then
                         local score = d
+                        if Config.AimPriority == "Distance" then score = dist3 end
+                        if Config.AimPriority == "Lowest health" then score = char:FindFirstChildOfClass("Humanoid").Health end
                         if Config.AimSticky and Aim.target == p then
                             score = score * Config.AimSwitchHysteresis
                         end
-                        score = score + dist3 * 0.03
+                        score = score + d * 0.0001
                         if not best or score < bestScore then best, bestScore, bestPart = p, score, part end
                     end
                 end
@@ -221,7 +301,7 @@ local function predict(part)
     if Config.AimBulletSpeed and Config.AimBulletSpeed > 0 then
         travel = (pos - Camera.CFrame.Position).Magnitude / Config.AimBulletSpeed
     end
-    return pos + vel * (ping + travel)
+    return pos + vel * math.clamp(ping + travel, 0, Config.AimMaxLead)
 end
 
 local function applyDelta(dx, dy, dt)
@@ -247,18 +327,22 @@ end
 
 local function updateAim(dt)
     local now = os.clock()
-    local active = Config.AimKeyMode == "Toggle" and Aim.toggled or UserInputService:IsKeyDown(Config.AimKey)
-    if not Config.AimEnabled or not active then Aim.target=nil; Aim.acquire=0; return end
+    local active = keyDown(Config.AimKey)
+    if Config.AimKeyMode == "Toggle" then active = Aim.toggled end
+    if UserInputService:GetFocusedTextBox() then active = false end
+    local ownHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if not ownHum or ownHum.Health <= 0 then active = false end
+    if not Config.AimEnabled or not active then Aim.target=nil; Aim.acquire=0; Aim.subPixel=Vector2.zero; return end
 
     local target, part = selectTarget()
-    if not target or not part then Aim.target=nil; Aim.acquire=0; return end
+    if not target or not part then Aim.target=nil; Aim.acquire=0; Aim.subPixel=Vector2.zero; return end
 
     if target ~= Aim.target then
         Aim.target = target
         Aim.acquire = now
-        Aim.reaction = math.random(Config.AimReactionMin, Config.AimReactionMax) / 1000
+        Aim.reaction = math.random(math.min(Config.AimReactionMin, Config.AimReactionMax), math.max(Config.AimReactionMin, Config.AimReactionMax)) / 1000
         Aim.phase = randPhase()
-        Aim.overshoot = 0; Aim.overshootVel = 0
+        Aim.overshoot = 0; Aim.overshootVel = (math.random()-0.5)*Config.AimOvershoot*50
         if math.random()*100 <= Config.AimHitChance then
             Aim.miss = Vector2.new(0,0)
         else
@@ -274,15 +358,15 @@ local function updateAim(dt)
     if Config.AimBoneVariance > 0 then
         local s = part.Size
         aimPos = aimPos + Vector3.new(
-            (math.random()-0.5)*Config.AimBoneVariance*s.X,
-            (math.random()-0.5)*Config.AimBoneVariance*s.Y, 0)
+            noise(now*0.2, Aim.phase)*0.5*Config.AimBoneVariance*s.X,
+            noise(now*0.2+9, Aim.phase)*0.5*Config.AimBoneVariance*s.Y, 0)
     end
 
     local sp = Camera:WorldToViewportPoint(aimPos)
     local vp = Camera.ViewportSize
-    local delta = (Vector2.new(sp.X, sp.Y) - Vector2.new(vp.X*0.5, vp.Y*0.5)) + Aim.miss
+    local delta = (Vector2.new(sp.X, sp.Y) - origin()) + Aim.miss
 
-    local maxPixels = Config.AimMaxAngle * (vp.Y / 90)
+    local maxPixels = Config.AimMaxAngle * (vp.Y / 90) * math.clamp(dt * 60, 0.1, 3)
     if delta.Magnitude > maxPixels then delta = delta.Unit * maxPixels end
 
     local rate = (1 - math.clamp(Config.AimSmooth, 0, 0.99)) * 18 + 0.8
@@ -304,8 +388,26 @@ end
 -- RCS
 -- ============================================================
 local WeaponBase = setmetatable({}, { __mode = "k" })
+local function writeRecoil(weapon, values, multiplier)
+    local readOnly = isreadonly and isreadonly(weapon)
+    local ok, err = pcall(function()
+        if readOnly and setreadonly then setreadonly(weapon, false) end
+        for key, value in pairs(values) do
+            if type(value) == "number" then weapon[key] = value * multiplier end
+        end
+    end)
+    if readOnly and setreadonly then pcall(setreadonly, weapon, true) end
+    return ok, err
+end
+local recoilApplied = false
 local function applyRCS()
-    if not Config.AimUseRCS then return end
+    if not Config.AimUseRCS then
+        if recoilApplied then
+            for weapon, values in pairs(WeaponBase) do writeRecoil(weapon, values, 1) end
+            recoilApplied = false
+        end
+        return
+    end
     local mult = 1 - math.clamp(Config.AimRCSStrength, 0, 0.95)
     for _, v in next, getgc(true) do
         if typeof(v) == "table" and rawget(v, "FireRate") then
@@ -314,14 +416,8 @@ local function applyRCS()
                 base = { Recoil=v.Recoil, ViewKick=v.ViewKick, GunKick=v.GunKick, CameraKick=v.CameraKick }
                 WeaponBase[v] = base
             end
-            pcall(function()
-                if setreadonly then setreadonly(v, false) end
-                if base.Recoil then v.Recoil = base.Recoil*mult end
-                if base.ViewKick then v.ViewKick = base.ViewKick*mult end
-                if base.GunKick then v.GunKick = base.GunKick*mult end
-                if base.CameraKick then v.CameraKick = base.CameraKick*mult end
-                if setreadonly then setreadonly(v, true) end
-            end)
+            writeRecoil(v, base, mult)
+            recoilApplied = true
         end
     end
 end
@@ -329,15 +425,17 @@ end
 -- ============================================================
 -- SILENT AIM
 -- ============================================================
-local Silent = { target=nil, installed=false }
+local Silent = { target=nil, installed=false, toggled=false }
 local function selectSilent()
     local vp = Camera.ViewportSize
-    local c = Vector2.new(vp.X*0.5, vp.Y*0.5)
+    local c = origin()
     local best, bestD, bestPart
     for _, p in ipairs(Players:GetPlayers()) do
         local char = p.Character
         local part = char and (char:FindFirstChild(Config.SilentBone) or char:FindFirstChild("Head"))
-        if isValid(p, char, part) then
+        if isValid(p, char, part, true)
+            and (part.Position - Camera.CFrame.Position).Magnitude <= Config.SilentMaxDistance
+            and (not Config.SilentWallCheck or visible(char, part)) then
             local sp, on = Camera:WorldToViewportPoint(part.Position)
             if on then
                 local d = (Vector2.new(sp.X, sp.Y)-c).Magnitude
@@ -350,31 +448,42 @@ end
 
 local function installSilent()
     if Silent.installed then return end
+    if not (getrawmetatable and setreadonly and newcclosure and getnamecallmethod and checkcaller) then return end
     Silent.installed = true
     local mt = getrawmetatable(game)
     local old = mt.__namecall
     setreadonly(mt, false)
-    mt.__namecall = newcclosure(function(self, ...)
+    local handler = newcclosure(function(self, ...)
         local method = getnamecallmethod()
-        local args = { ... }
-        if not checkcaller() and Config.SilentEnabled and self == Workspace then
+        local args = table.pack(...)
+        if running and not checkcaller() and Config.SilentEnabled and self == Workspace then
             local part = Silent.target
             if part and part.Parent and math.random()*100 <= Config.SilentHitChance then
                 if method == "Raycast" and typeof(args[1]) == "Vector3" and typeof(args[2]) == "Vector3" then
                     local origin, dir = args[1], args[2]
-                    args[2] = (part.Position - origin).Unit * math.max(dir.Magnitude, 1000)
-                    return old(self, unpack(args))
+                    local delta = part.Position - origin
+                    if delta.Magnitude < 0.001 then return old(self, ...) end
+                    args[2] = delta.Unit * dir.Magnitude
+                    return old(self, table.unpack(args, 1, args.n))
                 elseif (method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList")
                     and typeof(args[1]) == "Ray" then
                     local ray = args[1]
-                    args[1] = Ray.new(ray.Origin, (part.Position - ray.Origin).Unit * 1000)
-                    return old(self, unpack(args))
+                    local delta = part.Position - ray.Origin
+                    if delta.Magnitude < 0.001 then return old(self, ...) end
+                    args[1] = Ray.new(ray.Origin, delta.Unit * ray.Direction.Magnitude)
+                    return old(self, table.unpack(args, 1, args.n))
                 end
             end
         end
         return old(self, ...)
     end)
+    mt.__namecall = handler
     setreadonly(mt, true)
+    Silent.restore = function()
+        if mt.__namecall == handler then
+            setreadonly(mt, false); mt.__namecall = old; setreadonly(mt, true)
+        end
+    end
 end
 
 -- ============================================================
@@ -419,7 +528,13 @@ local function updateESP()
             local hum = char:FindFirstChildOfClass("Humanoid")
             local root = char:FindFirstChild("HumanoidRootPart")
             local head = char:FindFirstChild("Head")
-            local ok = hum and root and head and hum.Health > 0
+            local distance = root and (root.Position - Camera.CFrame.Position).Magnitude or math.huge
+            local inSight = root and visible(char, root)
+            local ok = hum and root and head and hum.Health > 0 and distance <= Config.EspMaxDistance
+            if Config.EspVisibleOnly and not inSight then ok = false end
+            local color = Config.EspChamsColor
+            if Config.EspVisibilityColors and inSight then color = Config.EspVisibleColor end
+            if Config.EspHighlightTarget and p == Aim.target then color = Config.EspTargetColor end
             if ok and Config.EspTeamCheck and p.Team and LocalPlayer.Team and p.Team == LocalPlayer.Team then
                 ok = false
             end
@@ -432,9 +547,10 @@ local function updateESP()
             -- Chams: external Highlight, adornee = character, parent = hidden folder
             if Config.EspMode == "Chams" or Config.EspMode == "Both" then
                 if not chamsCache[p] then
-                    chamsCache[p] = makeChams(char, Config.EspChamsColor, Config.EspChamsTransparency)
+                    chamsCache[p] = makeChams(char, color, Config.EspChamsTransparency)
                 else
-                    chamsCache[p].FillColor = Config.EspChamsColor
+                    chamsCache[p].Adornee = char
+                    chamsCache[p].FillColor = color
                     chamsCache[p].FillTransparency = Config.EspChamsTransparency
                 end
             elseif chamsCache[p] then
@@ -450,6 +566,9 @@ local function updateESP()
                         name  = Drawing.new("Text"),
                         hp    = Drawing.new("Text"),
                         dist  = Drawing.new("Text"),
+                        tracer = Drawing.new("Line"),
+                        healthBack = Drawing.new("Square"),
+                        healthFill = Drawing.new("Square"),
                     }
                     e.box.Thickness = 1.5
                     e.box.Filled = false
@@ -473,11 +592,32 @@ local function updateESP()
                     e.box.Visible = Config.EspBox
                     e.box.Position = top
                     e.box.Size = Vector2.new(width, height)
-                    e.box.Color = Config.EspChamsColor
+                    e.box.Color = color
+                    for _, label in ipairs({e.name, e.hp, e.dist}) do label.Size = Config.EspTextSize; label.Outline = true end
+                    local ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                    e.healthBack.Filled = true
+                    e.healthBack.Color = Color3.new(0,0,0)
+                    e.healthBack.Position = Vector2.new(top.X - 7, top.Y - 1)
+                    e.healthBack.Size = Vector2.new(5, height + 2)
+                    e.healthBack.Visible = Config.EspHealthBar
+                    e.healthFill.Filled = true
+                    e.healthFill.Color = Color3.fromRGB(240,65,65):Lerp(Color3.fromRGB(70,230,110), ratio)
+                    e.healthFill.Position = Vector2.new(top.X - 6, top.Y + height * (1-ratio))
+                    e.healthFill.Size = Vector2.new(3, math.max(1, height * ratio))
+                    e.healthFill.Visible = Config.EspHealthBar
+                    e.tracer.Visible = Config.EspTracers
+                    local vp = Camera.ViewportSize
+                    local start = Vector2.new(vp.X/2, vp.Y)
+                    if Config.EspTracerOrigin == "Center" then start = vp/2 end
+                    if Config.EspTracerOrigin == "Mouse" then start = UserInputService:GetMouseLocation() - GuiService:GetGuiInset() end
+                    e.tracer.From = start
+                    e.tracer.To = Vector2.new(feetSP.X, feetSP.Y)
+                    e.tracer.Color = color
+                    e.tracer.Thickness = 1
 
                     e.name.Visible = Config.EspName
                     e.name.Position = Vector2.new(headSP.X, top.Y - 18)
-                    e.name.Text = p.Name
+                    e.name.Text = Config.EspDisplayName and p.DisplayName or p.Name
                     e.name.Color = Color3.fromRGB(230, 230, 230)
 
                     e.hp.Visible = Config.EspHealth
@@ -487,18 +627,17 @@ local function updateESP()
 
                     e.dist.Visible = Config.EspDistance
                     e.dist.Position = Vector2.new(top.X + width + 6, top.Y + 4)
-                    e.dist.Text = string.format("%dm", math.floor((root.Position - Camera.CFrame.Position).Magnitude))
+                    e.dist.Text = string.format("%d studs", math.floor(distance))
                     e.dist.Color = Color3.fromRGB(190, 190, 190)
                 else
-                    e.box.Visible = false
-                    e.name.Visible = false
-                    e.hp.Visible = false
-                    e.dist.Visible = false
+                    for _, object in pairs(e) do object.Visible = false end
                 end
             elseif espCache[p] then
                 for _, obj in pairs(espCache[p]) do pcall(function() obj:Remove() end) end
                 espCache[p] = nil
             end
+        else
+            destroyESP(p)
         end
     end
 end
@@ -508,13 +647,14 @@ end
 -- ============================================================
 local soundMarkers = {}
 local soundConns = {}
+local soundLast = {}
 
 local function makeSoundMarker(char)
     local head = char:FindFirstChild("Head")
     if not head then return end
     local bb = Instance.new("BillboardGui")
     bb.Name = "\0"
-    bb.Size = UDim2.new(0, 40, 0, 40)
+    bb.Size = UDim2.new(0, 180, 0, 40)
     bb.StudsOffset = Vector3.new(0, 4, 0)
     bb.AlwaysOnTop = true
     bb.Adornee = head
@@ -526,7 +666,7 @@ local function makeSoundMarker(char)
     lbl.TextStrokeTransparency = 0.3
     lbl.Font = Enum.Font.SourceSansBold
     lbl.TextSize = 16
-    lbl.Text = "♪"
+    lbl.Text = "SOUND"
     lbl.Parent = bb
     return bb
 end
@@ -534,11 +674,15 @@ end
 local function hookSound(sound, player)
     if soundConns[sound] then return end
     soundConns[sound] = sound.Played:Connect(function()
-        if not Config.SoundEspEnabled then return end
+        if not running or not Config.SoundEspEnabled then return end
+        local now = os.clock()
+        if now - (soundLast[player] or 0) < Config.SoundEspCooldown then return end
+        soundLast[player] = now
         local char = player.Character
         local root = char and char:FindFirstChild("HumanoidRootPart")
         if not root then return end
         if (root.Position - Camera.CFrame.Position).Magnitude > Config.SoundEspMaxDist then return end
+        if Config.SoundEspReplay then
         local copy = Instance.new("Sound")
         copy.SoundId = sound.SoundId
         copy.Volume = Config.SoundEspVolume
@@ -546,7 +690,17 @@ local function hookSound(sound, player)
         copy.Parent = SoundService
         copy:Play()
         task.delay(2, function() if copy then copy:Destroy() end end)
-        if not soundMarkers[player] then soundMarkers[player] = makeSoundMarker(char) end
+        end
+        if soundMarkers[player] then soundMarkers[player]:Destroy() end
+        local marker = makeSoundMarker(char)
+        soundMarkers[player] = marker
+        if marker then
+            marker.TextLabel.Text = player.DisplayName .. " - SOUND"
+            task.delay(Config.SoundEspLifetime, function()
+                if soundMarkers[player] == marker then soundMarkers[player] = nil end
+                marker:Destroy()
+            end)
+        end
     end)
 end
 
@@ -556,6 +710,9 @@ local function scanSounds()
         soundConns = {}
         for p, m in pairs(soundMarkers) do m:Destroy(); soundMarkers[p] = nil end
         return
+    end
+    for sound, connection in pairs(soundConns) do
+        if not sound:IsDescendantOf(Workspace) then connection:Disconnect(); soundConns[sound] = nil end
     end
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer and p.Character then
@@ -569,10 +726,51 @@ end
 -- ============================================================
 -- LOOPS
 -- ============================================================
-RunService.RenderStepped:Connect(function(dt)
+local visuals = {}
+local function draw(kind)
+    if not Drawing then return nil end
+    local ok, item = pcall(Drawing.new, kind)
+    if ok then item.Transparency = 1; table.insert(visuals, item); return item end
+    return nil
+end
+local fovCircle, fovSquare, silentCircle, targetLine = draw("Circle"), draw("Square"), draw("Circle"), draw("Line")
+local function updateIndicators()
+    for _, item in ipairs(visuals) do item.Visible = false end
+    local center = origin()
+    local fov = Config.AimFOVShape == "Square" and fovSquare or fovCircle
+    if fov and Config.AimShowFOV and Config.AimEnabled then
+        fov.Color = Config.AimFOVColor; fov.Thickness = 1; fov.Filled = false
+        if Config.AimFOVShape == "Square" then
+            fov.Position = center - Vector2.new(Config.AimFOV, Config.AimFOV)
+            fov.Size = Vector2.new(Config.AimFOV*2, Config.AimFOV*2)
+        else fov.Position = center; fov.Radius = Config.AimFOV end
+        fov.Visible = true
+    end
+    if silentCircle and Config.SilentShowFOV and Config.SilentEnabled then
+        silentCircle.Position = center; silentCircle.Radius = Config.SilentFOV
+        silentCircle.Color = Color3.fromRGB(180,120,240); silentCircle.Filled = false
+        silentCircle.Thickness = 1; silentCircle.Visible = true
+    end
+    local char = Aim.target and Aim.target.Character
+    local part = char and getAimPart(char)
+    if targetLine and Config.AimShowTarget and part then
+        local point, on = Camera:WorldToViewportPoint(predict(part))
+        targetLine.From = center; targetLine.To = Vector2.new(point.X, point.Y)
+        targetLine.Color = Config.EspTargetColor; targetLine.Thickness = 1; targetLine.Visible = on
+    end
+end
+connect(RunService.RenderStepped, function(dt)
+    if not running then return end
+    Camera = Workspace.CurrentCamera
+    if not Camera then return end
     updateAim(dt)
     updateESP()
-    if Config.SilentEnabled then
+    updateIndicators()
+    local silentActive = Config.SilentEnabled and not UserInputService:GetFocusedTextBox()
+    if Config.SilentKeyMode == "Hold" then silentActive = silentActive and keyDown(Config.SilentKey) end
+    if Config.SilentKeyMode == "Toggle" then silentActive = silentActive and Silent.toggled end
+    if Config.SilentFirstPersonOnly then silentActive = silentActive and (Camera.CFrame.Position-Camera.Focus.Position).Magnitude < 1 end
+    if silentActive then
         local _, part = selectSilent()
         Silent.target = part
     else
@@ -581,21 +779,30 @@ RunService.RenderStepped:Connect(function(dt)
 end)
 
 task.spawn(function()
-    while task.wait(0.25) do applyRCS() end
+    while running and task.wait(0.5) do if getgc then pcall(applyRCS) end end
 end)
 
 task.spawn(function()
-    while task.wait(1.0) do scanSounds() end
+    while running and task.wait(0.5) do pcall(scanSounds) end
 end)
 
-UserInputService.InputBegan:Connect(function(input, gp)
+connect(UserInputService.InputBegan, function(input, gp)
     if gp then return end
-    if Config.AimKeyMode == "Toggle" and input.KeyCode == Config.AimKey then
+    if Config.AimKeyMode == "Toggle" and (input.KeyCode == Config.AimKey or input.UserInputType == Config.AimKey) then
         Aim.toggled = not Aim.toggled
     end
+    if Config.SilentKeyMode == "Toggle" and (input.KeyCode == Config.SilentKey or input.UserInputType == Config.SilentKey) then Silent.toggled = not Silent.toggled end
+end)
+connect(UserInputService.WindowFocusReleased, function() Aim.toggled = false; Silent.toggled = false end)
+connect(Players.PlayerRemoving, function(player)
+    destroyESP(player)
+    if soundMarkers[player] then soundMarkers[player]:Destroy(); soundMarkers[player] = nil end
+    soundLast[player] = nil
+    friends[player] = nil
+    if Aim.target == player then Aim.target = nil end
 end)
 
-installSilent()
+local silentReady, silentError = pcall(installSilent)
 
 -- ============================================================
 -- FLUENT UI
@@ -604,7 +811,7 @@ applyBloodTheme()
 
 local Window = Fluent:CreateWindow({
     Title = "Blood",
-    SubTitle = "rosiege",
+    SubTitle = "2.0 | expanded features",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     Acrylic = false,                -- blur is a detection vector; off by default
@@ -632,11 +839,11 @@ local Tabs = {
 -- AIM TAB
 Tabs.Aim:AddSection("Target")
 Tabs.Aim:AddToggle("AimEnabled", { Title="Enable Aimbot", Default=Config.AimEnabled, Callback=function(v) Config.AimEnabled=v end })
-Tabs.Aim:AddKeybind("AimKey", { Title="Aim Key", Default=Config.AimKey, Callback=function(v) Config.AimKey=v end })
-Tabs.Aim:AddDropdown("AimMethod", { Title="Method", Values={"Hybrid","Mouse","Camera"}, Default=Config.AimMethod, Callback=function(v) Config.AimMethod=v end })
+Tabs.Aim:AddKeybind("AimKey", { Title="Aim Key", Default=keyName(Config.AimKey), Mode="Hold", ChangedCallback=function(v) Config.AimKey=v; Aim.toggled=false end })
+Tabs.Aim:AddDropdown("AimMethod", { Title="Method", Values={"Hybrid","Mouse","Camera"}, Default=table.find({"Hybrid","Mouse","Camera"}, Config.AimMethod) or 1, Callback=function(v) Config.AimMethod=v end })
 Tabs.Aim:AddSlider("AimFOV", { Title="FOV", Default=Config.AimFOV, Min=10, Max=300, Rounding=0, Callback=function(v) Config.AimFOV=v end })
-Tabs.Aim:AddDropdown("AimFOVShape", { Title="FOV Shape", Values={"Circle","Square"}, Default=Config.AimFOVShape, Callback=function(v) Config.AimFOVShape=v end })
-Tabs.Aim:AddDropdown("AimBone", { Title="Bone", Values={"Head","UpperTorso","Torso","HumanoidRootPart"}, Default=Config.AimBone, Callback=function(v) Config.AimBone=v end })
+Tabs.Aim:AddDropdown("AimFOVShape", { Title="FOV Shape", Values={"Circle","Square"}, Default=table.find({"Circle","Square"}, Config.AimFOVShape) or 1, Callback=function(v) Config.AimFOVShape=v end })
+Tabs.Aim:AddDropdown("AimBone", { Title="Bone", Values={"Head","UpperTorso","Torso","HumanoidRootPart","Nearest"}, Default=table.find({"Head","UpperTorso","Torso","HumanoidRootPart","Nearest"}, Config.AimBone) or 1, Callback=function(v) Config.AimBone=v end })
 Tabs.Aim:AddToggle("AimSticky", { Title="Sticky Target", Default=Config.AimSticky, Callback=function(v) Config.AimSticky=v end })
 Tabs.Aim:AddSlider("AimSwitchHysteresis", { Title="Switch Hysteresis", Default=Config.AimSwitchHysteresis, Min=0.3, Max=1.0, Rounding=2, Callback=function(v) Config.AimSwitchHysteresis=v end })
 Tabs.Aim:AddSlider("AimMaxDistance", { Title="Max Distance", Default=Config.AimMaxDistance, Min=50, Max=1000, Rounding=0, Callback=function(v) Config.AimMaxDistance=v end })
@@ -645,11 +852,11 @@ Tabs.Aim:AddToggle("AimTeamCheck", { Title="Team Check", Default=Config.AimTeamC
 Tabs.Aim:AddToggle("AimIgnoreFriends", { Title="Ignore Friends", Default=Config.AimIgnoreFriends, Callback=function(v) Config.AimIgnoreFriends=v end })
 
 Tabs.Aim:AddSection("Humanizer")
-Tabs.Aim:AddDropdown("AimKeyMode", { Title="Key Mode", Values={"Hold","Toggle"}, Default=Config.AimKeyMode, Callback=function(v) Config.AimKeyMode=v end })
+Tabs.Aim:AddDropdown("AimKeyMode", { Title="Key Mode", Values={"Hold","Toggle"}, Default=table.find({"Hold","Toggle"}, Config.AimKeyMode) or 1, Callback=function(v) Config.AimKeyMode=v end })
 Tabs.Aim:AddSlider("AimReactionMin", { Title="Reaction Min (ms)", Default=Config.AimReactionMin, Min=0, Max=400, Rounding=0, Callback=function(v) Config.AimReactionMin=v end })
 Tabs.Aim:AddSlider("AimReactionMax", { Title="Reaction Max (ms)", Default=Config.AimReactionMax, Min=0, Max=500, Rounding=0, Callback=function(v) Config.AimReactionMax=v end })
 Tabs.Aim:AddSlider("AimSmooth", { Title="Smoothing", Default=Config.AimSmooth, Min=0.05, Max=0.99, Rounding=2, Callback=function(v) Config.AimSmooth=v end })
-Tabs.Aim:AddSlider("AimMaxAngle", { Title="Max Angle (deg/frame)", Default=Config.AimMaxAngle, Min=0.3, Max=8, Rounding=1, Callback=function(v) Config.AimMaxAngle=v end })
+Tabs.Aim:AddSlider("AimMaxAngle", { Title="Turn limit (degrees at 60 FPS)", Default=Config.AimMaxAngle, Min=0.3, Max=8, Rounding=1, Callback=function(v) Config.AimMaxAngle=v end })
 Tabs.Aim:AddSlider("AimJitter", { Title="Jitter", Default=Config.AimJitter, Min=0, Max=3, Rounding=2, Callback=function(v) Config.AimJitter=v end })
 Tabs.Aim:AddSlider("AimOvershoot", { Title="Overshoot", Default=Config.AimOvershoot, Min=0, Max=1, Rounding=2, Callback=function(v) Config.AimOvershoot=v end })
 Tabs.Aim:AddSlider("AimBoneVariance", { Title="Bone Variance", Default=Config.AimBoneVariance, Min=0, Max=1, Rounding=2, Callback=function(v) Config.AimBoneVariance=v end })
@@ -667,7 +874,7 @@ Tabs.Aim:AddSlider("SilentHitChance", { Title="Silent Hit %", Default=Config.Sil
 -- ESP TAB
 Tabs.ESP:AddSection("External ESP")
 Tabs.ESP:AddToggle("EspEnabled", { Title="Enable ESP", Default=Config.EspEnabled, Callback=function(v) Config.EspEnabled=v end })
-Tabs.ESP:AddDropdown("EspMode", { Title="Mode", Values={"Drawing","Chams","Both"}, Default=Config.EspMode, Callback=function(v) Config.EspMode=v end })
+Tabs.ESP:AddDropdown("EspMode", { Title="Mode", Values={"Drawing","Chams","Both"}, Default=table.find({"Drawing","Chams","Both"}, Config.EspMode) or 1, Callback=function(v) Config.EspMode=v end })
 Tabs.ESP:AddToggle("EspBox", { Title="Box", Default=Config.EspBox, Callback=function(v) Config.EspBox=v end })
 Tabs.ESP:AddToggle("EspName", { Title="Name", Default=Config.EspName, Callback=function(v) Config.EspName=v end })
 Tabs.ESP:AddToggle("EspHealth", { Title="Health", Default=Config.EspHealth, Callback=function(v) Config.EspHealth=v end })
@@ -685,11 +892,14 @@ Tabs.ESP:AddSlider("SoundEspVolume", { Title="Volume", Default=Config.SoundEspVo
 Tabs.Config:AddSection("Configs")
 Tabs.Config:AddInput("ConfigName", { Title="Name", Default="default", Placeholder="config_name", Callback=function(v) ConfigName=v end })
 Tabs.Config:AddButton({ Title="Save", Callback=function() saveConfig(ConfigName) end })
-Tabs.Config:AddButton({ Title="Load", Callback=function() loadConfig(ConfigName) end })
+Tabs.Config:AddButton({ Title="Load", Callback=function() notify(loadConfig(ConfigName) and "Loaded "..ConfigName or "Could not load that config.") end })
 Tabs.Config:AddDropdown("ConfigList", { Title="Saved", Values=listConfigs(), Default="", Callback=function(v) if v and v~="" then ConfigName=v; loadConfig(v) end end })
 Tabs.Config:AddButton({ Title="Set Autoload", Callback=function()
     ensureFolder()
-    writefile(ConfigFolder.."/autoload.json", HttpService:JSONEncode({ name=ConfigName }))
+    if writefile then
+        local ok, err = pcall(writefile, ConfigFolder.."/autoload.json", HttpService:JSONEncode({ name=ConfigName }))
+        notify(ok and "Autoload set to "..ConfigName or err)
+    else notify("Config saving is unavailable.") end
 end })
 
 -- THEME TAB
@@ -706,3 +916,106 @@ Tabs.Theme:AddColorpicker("ThemeOutline", { Title="Outline", Default=BloodTheme.
 end })
 Tabs.Theme:AddButton({ Title="Reset to Blood", Callback=applyBloodTheme })
 
+
+
+-- Expanded feature controls. Every control maps directly to a runtime setting.
+local function toggle(tab, id, title)
+    return tab:AddToggle(id, {Title=title, Default=Config[id], Callback=function(v) Config[id]=v end})
+end
+local function slider(tab, id, title, lo, hi, decimals)
+    return tab:AddSlider(id, {Title=title, Default=Config[id], Min=lo, Max=hi, Rounding=decimals or 0, Callback=function(v) Config[id]=v end})
+end
+local function dropdown(tab, id, title, values)
+    return tab:AddDropdown(id, {Title=title, Values=values, Default=table.find(values,Config[id]) or 1, Callback=function(v) Config[id]=v end})
+end
+local function colorpicker(tab, id, title)
+    return tab:AddColorpicker(id, {Title=title, Default=Config[id], Callback=function(v) Config[id]=v end})
+end
+Tabs.Aim:AddSection("Target selection and indicators")
+dropdown(Tabs.Aim,"AimPriority","Target priority",{"Crosshair","Distance","Lowest health"})
+dropdown(Tabs.Aim,"AimOrigin","FOV origin",{"Screen center","Mouse"})
+slider(Tabs.Aim,"AimSensitivity","Mouse sensitivity",0.1,3,2)
+slider(Tabs.Aim,"AimMaxLead","Prediction limit (seconds)",0,1,2)
+toggle(Tabs.Aim,"AimSkipForcefield","Skip protected characters")
+toggle(Tabs.Aim,"AimShowFOV","Show aim FOV")
+toggle(Tabs.Aim,"AimShowTarget","Show target line")
+colorpicker(Tabs.Aim,"AimFOVColor","Aim FOV color")
+Tabs.Aim:AddSection("Silent aim controls")
+Tabs.Aim:AddKeybind("SilentKey", {Title="Silent aim key", Default=keyName(Config.SilentKey), Mode="Hold", ChangedCallback=function(v) Config.SilentKey=v; Silent.toggled=false end})
+dropdown(Tabs.Aim,"SilentKeyMode","Activation",{"Always","Hold","Toggle"})
+dropdown(Tabs.Aim,"SilentBone","Silent aim bone",{"Head","UpperTorso","Torso","HumanoidRootPart"})
+slider(Tabs.Aim,"SilentMaxDistance","Silent max distance (studs)",50,2000)
+toggle(Tabs.Aim,"SilentFirstPersonOnly","First person only")
+toggle(Tabs.Aim,"SilentWallCheck","Silent wall check")
+toggle(Tabs.Aim,"SilentTeamCheck","Silent team check")
+toggle(Tabs.Aim,"SilentIgnoreFriends","Silent ignore friends")
+toggle(Tabs.Aim,"SilentShowFOV","Show silent aim FOV")
+Tabs.ESP:AddSection("Expanded overlays")
+toggle(Tabs.ESP,"EspHealthBar","Health bars")
+toggle(Tabs.ESP,"EspTracers","Tracers")
+dropdown(Tabs.ESP,"EspTracerOrigin","Tracer origin",{"Bottom","Center","Mouse"})
+toggle(Tabs.ESP,"EspDisplayName","Use display names")
+slider(Tabs.ESP,"EspTextSize","Text size",10,24)
+slider(Tabs.ESP,"EspMaxDistance","ESP max distance (studs)",50,3000)
+toggle(Tabs.ESP,"EspVisibleOnly","Only show visible players")
+toggle(Tabs.ESP,"EspVisibilityColors","Color visible players differently")
+colorpicker(Tabs.ESP,"EspVisibleColor","Visible player color")
+toggle(Tabs.ESP,"EspHighlightTarget","Highlight current target")
+colorpicker(Tabs.ESP,"EspTargetColor","Current target color")
+Tabs.ESP:AddSection("Sound cues")
+slider(Tabs.ESP,"SoundEspLifetime","Marker duration (seconds)",0.25,5,2)
+slider(Tabs.ESP,"SoundEspCooldown","Cue cooldown (seconds)",0.1,2,2)
+toggle(Tabs.ESP,"SoundEspReplay","Replay sound cues")
+slider(Tabs.ESP,"SoundEspPitch","Replay pitch",0.5,2,2)
+
+syncOptions = function()
+    for id, value in pairs(Config) do
+        local option = Fluent.Options[id]
+        if option then
+            pcall(function()
+                if typeof(value) == "EnumItem" then option:SetValue(keyName(value), "Hold")
+                elseif typeof(value) == "Color3" then option:SetValueRGB(value)
+                else option:SetValue(value) end
+            end)
+        end
+    end
+    Aim.toggled = false; Silent.toggled = false
+end
+Tabs.Config:AddButton({Title="Reset all settings", Callback=function()
+    Config = table.clone(DefaultConfig); syncOptions(); notify("Settings reset.")
+end})
+Tabs.Config:AddButton({Title="Refresh saved configs", Callback=function()
+    Fluent.Options.ConfigList:SetValues(listConfigs())
+end})
+local function unload()
+    if not running then return end
+    running = false; Config.SilentEnabled = false; Silent.target = nil
+    for _, connection in ipairs(connections) do connection:Disconnect() end
+    for _, connection in pairs(soundConns) do connection:Disconnect() end
+    for player in pairs(espCache) do destroyESP(player) end
+    for player in pairs(chamsCache) do destroyESP(player) end
+    for _, item in ipairs(visuals) do pcall(function() item:Remove() end) end
+    for weapon, values in pairs(WeaponBase) do writeRecoil(weapon, values, 1) end
+    if Silent.restore then pcall(Silent.restore) end
+    HiddenESP:Destroy()
+    Fluent:Destroy()
+    if environment.BloodUnload == unload then environment.BloodUnload = nil end
+end
+environment.BloodUnload = unload
+Tabs.Config:AddButton({Title="Unload Blood", Callback=unload})
+Tabs.Aim:AddSection("Aim presets")
+local presets = {
+    {"Smooth", {AimSmooth=0.93, AimMaxAngle=1.2, AimFOV=65, AimJitter=0.08, AimBoneVariance=0.12, AimReactionMin=140, AimReactionMax=210}},
+    {"Balanced", {AimSmooth=0.80, AimMaxAngle=2.5, AimFOV=95, AimJitter=0.05, AimBoneVariance=0.08, AimReactionMin=90, AimReactionMax=150}},
+    {"Responsive", {AimSmooth=0.40, AimMaxAngle=5, AimFOV=130, AimJitter=0, AimBoneVariance=0, AimReactionMin=30, AimReactionMax=60}},
+}
+for _, preset in ipairs(presets) do
+    Tabs.Aim:AddButton({Title=preset[1], Callback=function()
+        for key, value in pairs(preset[2]) do Config[key] = value end
+        syncOptions(); notify(preset[1] .. " aim settings applied.")
+    end})
+end
+Window:SelectTab(1)
+notify("Blood 2.0 loaded. New targeting, FOV, health bars, tracers and sound cue controls are available.")
+if not Drawing then notify("Drawing API unavailable: FOV, boxes, bars and tracers need Drawing support. Chams and sound markers remain available.") end
+if not silentReady or not Silent.installed then notify("Silent aim hook unavailable in this environment."); warn(silentError or "Missing hook APIs") end
