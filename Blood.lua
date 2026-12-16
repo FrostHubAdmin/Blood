@@ -2,7 +2,7 @@ local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/
 local environment = getgenv and getgenv() or _G
 if type(environment.BloodUnload) == "function" then pcall(environment.BloodUnload) end
 
--- Blood 2.2.2 - rebuilt camera aim and focused controls
+-- Blood 2.2.3 - rebuilt camera aim and focused controls
 -- language: Luau, file: Blood.lua, target: Roblox executor (Fluent UI)
 -- Camera aim, recoil, config, external ESP and sound ESP.
 
@@ -119,7 +119,7 @@ local function connect(signal, callback)
     return c
 end
 local function notify(message)
-    Fluent:Notify({Title="Blood 2.2.2", Content=tostring(message), Duration=4})
+    Fluent:Notify({Title="Blood 2.2.3", Content=tostring(message), Duration=4})
 end
 local function keyName(key)
     if key == Enum.UserInputType.MouseButton1 then return "MouseLeft" end
@@ -341,10 +341,12 @@ local function acquisitionReport()
     Camera=Workspace.CurrentCamera
     if not Camera then return "Camera unavailable" end
     local target=selectTarget(true)
-    return string.format("Aim status: %s\nActivation: %s / %s\nRadius: %.0f px | Range: %.0f studs\nTeam filter: %s | Friend filter: %s | Visibility filter: %s\n%s\nCandidate now: %s\nIn free-for-all, try Exclude teammates OFF if the report says same team. Friendship checks that fail are retried; unknown friendship is not treated as a confirmed friend.",
+    return string.format("Aim status: %s\nActivation: %s / %s\nRadius: %.0f px | Range: %.0f studs\nTeam filter: %s | Friend filter: %s | Visibility filter: %s\n%s\nCandidate now: %s\nSmoothing: %.0f ms (0 = snap)\nPrediction enabled: %s\nLast tracked part: %s\nLast vertical prediction offset: %.3f studs\nLast angular error immediately after correction: %s\nIn free-for-all, try Exclude teammates OFF if the report says same team.",
         Aim.status,Config.AimKeyMode,keyName(Config.AimKey),configNumber("AimFOV",10,400),
         configNumber("AimMaxDistance",50,2000),tostring(Config.AimTeamCheck),tostring(Config.AimIgnoreFriends),
-        tostring(Config.AimWallCheck),Aim.scanSummary or "No scan",target and target.DisplayName or "none")
+        tostring(Config.AimWallCheck),Aim.scanSummary or "No scan",target and target.DisplayName or "none",
+        configNumber("AimResponse",0,300),tostring(Config.AimPrediction),Aim.lastPartName or "no sample",
+        Aim.lastLeadY or 0,Aim.lastAngleError and string.format("%.3f degrees",Aim.lastAngleError) or "no sample")
 end
 
 local function predict(part)
@@ -358,8 +360,10 @@ end
 
 local function trackingAlpha(angle, dt)
     if dt <= 0 or angle <= 0 then return 0 end
+    local response = configNumber("AimResponse", 0, 300)
+    if response == 0 then return 1 end
     -- Response is a half-life in milliseconds, independent of frame rate.
-    local halfLife = configNumber("AimResponse", 10, 300) / 1000
+    local halfLife = response / 1000
     local alpha = 1 - math.exp(-math.log(2) * dt / halfLife)
     local limit = math.rad(configNumber("AimTurnSpeed", 30, 720)) * dt
     return math.min(alpha, limit / angle, 1)
@@ -434,6 +438,7 @@ local function applyDelta(aimPosition, dt)
     local _, _, roll = frame:ToEulerAnglesYXZ()
     local desired = CFrame.lookAt(frame.Position, aimPosition) * CFrame.Angles(0, 0, roll)
     Camera.CFrame = frame:Lerp(desired, alpha)
+    Aim.lastAngleError = math.deg(math.acos(math.clamp(Camera.CFrame.LookVector:Dot(offset.Unit), -1, 1)))
     if RecoilCamera.active then captureRecoilRotation(Camera) end
 end
 
@@ -457,10 +462,12 @@ local function updateAim(dt)
     if target ~= Aim.target or part ~= Aim.part then
         Aim.target=target; Aim.part=part; Aim.acquire=now
     end
-    if now - Aim.acquire < configNumber("AimDelay", 0, 300) / 1000 then
+    if configNumber("AimResponse", 0, 300) > 0 and now - Aim.acquire < configNumber("AimDelay", 0, 300) / 1000 then
         Aim.status="Acquiring: " .. target.DisplayName; return
     end
     local aimPosition = predict(part)
+    Aim.lastPartName = part.Name
+    Aim.lastLeadY = aimPosition.Y - part.Position.Y
     local point, onScreen = Camera:WorldToViewportPoint(aimPosition)
     if not onScreen or point.Z <= 0 then resetAim("Searching: aim point off screen"); return end
     Aim.status="Tracking: " .. target.DisplayName
@@ -795,7 +802,7 @@ applyBloodTheme()
 
 local Window = Fluent:CreateWindow({
     Title = "Blood",
-    SubTitle = "2.2.2 | compact aim",
+    SubTitle = "2.2.3 | compact aim",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     Acrylic = false,                -- blur is a detection vector; off by default
@@ -848,7 +855,7 @@ end})
 local aimStatus = Tabs.Aim:AddParagraph({Title="Status", Content="Off"})
 Tabs.Aim:AddSection("Tracking")
 slider(Tabs.Aim,"AimFOV","Aim radius (pixels)",10,400)
-slider(Tabs.Aim,"AimResponse","Smoothing (ms; lower is faster)",10,300)
+slider(Tabs.Aim,"AimResponse","Smoothing (0 = instant snap)",0,300)
 dropdown(Tabs.Aim,"AimBone","Aim point",{"Head","UpperTorso","Torso","HumanoidRootPart","Nearest"})
 toggle(Tabs.Aim,"AimTeamCheck","Exclude teammates")
 toggle(Tabs.Aim,"AimShowFOV","Show aim circle")
@@ -991,5 +998,5 @@ end
 environment.BloodUnload = unload
 Tabs.Config:AddButton({Title="Unload Blood", Callback=unload})
 Window:SelectTab(1)
-notify("Blood 2.2.2 loaded. Aim controls simplified. Diagnostics and aim reset are in Config.")
+notify("Blood 2.2.3 loaded. Aim controls simplified. Diagnostics and aim reset are in Config.")
 if not Drawing then notify("Drawing API unavailable: FOV, boxes, bars and tracers need Drawing support. Chams and sound markers remain available.") end
