@@ -1,35 +1,41 @@
-# Blood 2.1.1
+# Blood 2.2
 
-Numeric settings from sliders and saved configs are normalized before use. This fixes the string-versus-number comparison that prevented camera recoil control from starting. The status report now gives a specific pause reason and clears an old error after a successful camera update.
+Rebuilt camera aim with a focused Aim tab. Camera recoil control now has its own Recoil tab; its working algorithm and saved settings are preserved. ESP and sound ESP remain available.
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/FrostHubAdmin/Blood/main/Blood.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/FrostHubAdmin/Blood/main/Blood.lua?v=2.2"))()
 ```
 
-## Feature additions
+## Aim
 
-### Camera recoil control
+Enable aim and hold right mouse by default. Existing saved activation keys are retained. The activation mode can be changed to Toggle. Status shows when aim is ready, acquiring, tracking or paused.
 
-The recoil toggle now uses the camera-lock method recovered from https://pastefy.app/ihYpxG2n/raw. It no longer searches the garbage collector for guessed weapon fields.
+- Circular acquisition radius in viewport pixels, centered on the screen.
+- Closest-to-crosshair acquisition, with a stable lock while the target remains valid. Loss of visibility, death, range or radius causes a new search.
+- Head, upper torso, root or nearest body-part selection, with fallback for different character rigs.
+- Frame-rate-independent exponential smoothing. Response is a half-life in milliseconds: lower values track faster. An angular speed limit bounds camera movement after smoothing.
+- Team, friendship, health, forcefield, visibility, range and on-screen checks. Visibility rays ignore the local character and camera; hitting the intended target counts as visible.
+- Camera corrections update the recoil baseline so the two controls cooperate.
+- Hold/Toggle activation, keyboard and mouse binding, and pause handling for menus, typing, lost focus, death and scripted cameras.
 
-Open Aim, enable camera recoil control, and set strength to 1 for full correction. Control is disabled by default on a fresh configuration. It runs in first person by default, pauses for menus, typing, lost focus, death and scripted cameras, and recaptures the current view when resuming or when the camera changes. Mouse sensitivity is adjustable; 0.008 matches the recovered script. Camera aim adjustments update the stored view so aim and recoil control do not overwrite each other. Unload removes the render binding and input connections.
+The main Aim tab contains 13 controls and a live status. Less common options are in Aim settings: turn speed, acquisition delay, protection filtering, indicator color and optional manual velocity lead. Prediction is disabled by default. Fixed lead does not model bullet drop or automatically detect projectile speed.
 
-This controls camera rotation only. Bullet spread and weapon animation are separate. Disable other camera-lock/no-recoil scripts while evaluating it.
+Removed random jitter, artificial overshoot, randomized miss offsets, noisy body-part offsets, three competing aim methods, redundant FOV geometry and prioritization controls, and the experimental generic Silent Aim hook. The script no longer intercepts game raycasts.
 
-### Existing features
+Reset aim settings restores only aim defaults and preserves recoil settings. Saved configs ignore removed fields; new settings receive their defaults.
 
-- Aim presets: Smooth, Balanced and Responsive.
-- Target priority: closest to crosshair, closest in world distance, or lowest health.
-- Nearest body-part selection; configurable prediction limit and mouse sensitivity.
-- Circle or square aim FOV; screen-center or mouse origin; target line and FOV color.
-- Keyboard or mouse activation with Hold/Toggle controls.
-- Independent silent aim key, activation mode, bone, distance, wall/team/friend checks, first-person restriction and FOV indicator.
-- ESP health bars, tracers with selectable origins, visibility colors, target highlight, distance limits, display names and adjustable text size.
-- Sound markers with player labels, duration and cooldown controls; optional sound replay and pitch.
-- Settings reset, saved-config refresh, UI synchronization on load, and unload cleanup.
+## Recoil
 
-Distance values use Roblox studs. Drawing overlays require a compatible Drawing API. Camera update order and raycast hooks depend on the game's implementation; no universal compatibility is claimed.
+The camera-lock method was recovered from https://pastefy.app/ihYpxG2n/raw. Enable Recoil > Enable recoil control and set strength to 1 for full correction. The default mouse sensitivity remains 0.008. First-person restriction, pause handling, camera replacement handling, numeric normalization and status copying are retained.
+
+Camera recoil control changes camera rotation. Spread and weapon animation are separate. Disable other camera-lock scripts while evaluating it.
+
+## ESP and settings
+
+ESP provides boxes, names, health bars, distance, tracers, external highlights, visibility colors and current-target highlighting. Sound ESP supports labeled markers, duration, cooldown and optional sound replay. Config saving, loading, autoload, reset and unload remain available. Drawing overlays require executor Drawing support.
 
 ## Validation
 
-Compiled with the official Luau 0.750 compiler. Ten isolated behavior checks covered target priorities, FOV shapes, maximum distance, nearest-part selection and bounded prediction. Twenty-one additional checks covered full-strength camera correction, preservation of position and roll, mouse input, pitch limits, disabling/re-enabling, focus, menus, typing, third-person views, camera replacement, zero strength, death, scripted cameras, numeric strings and invalid numeric input. These checks use mocked Roblox objects. Live gameplay and executor compatibility have not been tested.
+Compiled with the official Luau 0.750 compiler. The local mock tests cover 33 rebuilt aim behaviors, 9 activation key behaviors and 21 recoil/settings regression checks. These include target rejection and reacquisition, visibility, fixed lead bounds, response at 30/144 FPS, angular limits, menu/focus/activation states, mouse keybind normalization and recoil baseline coordination.
+
+Tests use mocked Roblox objects; live aim gameplay and executor compatibility still require user testing. The user confirmed the previous camera recoil implementation works in their game.
