@@ -1,10 +1,20 @@
-# Blood 2.0
+# Blood 2.1
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/FrostHubAdmin/Blood/main/Blood.lua"))()
 ```
 
 ## Feature additions
+
+### Camera recoil control
+
+The recoil toggle now uses the camera-lock method recovered from https://pastefy.app/ihYpxG2n/raw. It no longer searches the garbage collector for guessed weapon fields.
+
+Open Aim, enable camera recoil control, and set strength to 1 for full correction. Control is disabled by default on a fresh configuration. It runs in first person by default, pauses for menus, typing, lost focus, death and scripted cameras, and recaptures the current view when resuming or when the camera changes. Mouse sensitivity is adjustable; 0.008 matches the recovered script. Camera aim adjustments update the stored view so aim and recoil control do not overwrite each other. Unload removes the render binding and input connections.
+
+This controls camera rotation only. Bullet spread and weapon animation are separate. Disable other camera-lock/no-recoil scripts while evaluating it.
+
+### Existing features
 
 - Aim presets: Smooth, Balanced and Responsive.
 - Target priority: closest to crosshair, closest in world distance, or lowest health.
@@ -16,8 +26,8 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/FrostHubAdmin/Blood/m
 - Sound markers with player labels, duration and cooldown controls; optional sound replay and pitch.
 - Settings reset, saved-config refresh, UI synchronization on load, and unload cleanup.
 
-Distance values use Roblox studs. Drawing overlays require a compatible Drawing API. Weapon recoil and raycast hooks depend on the game's implementation; no universal compatibility is claimed.
+Distance values use Roblox studs. Drawing overlays require a compatible Drawing API. Camera update order and raycast hooks depend on the game's implementation; no universal compatibility is claimed.
 
 ## Validation
 
-Compiled with the official Luau 0.750 compiler. Ten isolated behavior checks covered target priorities, FOV shapes, maximum distance, nearest-part selection and bounded prediction. These checks use mocked Roblox objects. Live gameplay and executor compatibility have not been tested.
+Compiled with the official Luau 0.750 compiler. Ten isolated behavior checks covered target priorities, FOV shapes, maximum distance, nearest-part selection and bounded prediction. Sixteen additional checks covered full-strength camera correction, preservation of position and roll, mouse input, pitch limits, disabling/re-enabling, focus, menus, typing, third-person views, camera replacement, zero strength, death and scripted cameras. These checks use mocked Roblox objects. Live gameplay and executor compatibility have not been tested.

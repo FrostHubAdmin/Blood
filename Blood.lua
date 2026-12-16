@@ -2,7 +2,7 @@ local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/
 local environment = getgenv and getgenv() or _G
 if type(environment.BloodUnload) == "function" then pcall(environment.BloodUnload) end
 
--- Blood 2.0 - expanded targeting, overlays and sound cues
+-- Blood 2.1 - integrated camera recoil control
 -- language: Luau, file: Blood.lua, target: Roblox executor (Fluent UI)
 -- Blood — Rosiege legit suite: aim v2, recoil, config, external ESP, sound ESP.
 -- Fluent is loaded above. Game-specific weapon/raycast systems may need adapters.
@@ -75,7 +75,8 @@ local DefaultConfig = {
     AimSwitchHysteresis = 0.7, AimMaxDistance = 400,
     AimBone = "Head", AimWallCheck = true, AimTeamCheck = true,
     AimIgnoreFriends = true, AimPrediction = true, AimBulletSpeed = 0,
-    AimUseRCS = true, AimRCSStrength = 0.65,
+    AimUseRCS = false, AimRCSStrength = 1,
+    RecoilSensitivity = 0.008, RecoilFirstPersonOnly = true,
     AimSensitivity = 1, AimPriority = "Crosshair", AimOrigin = "Screen center",
     AimShowFOV = true, AimShowTarget = true, AimFOVColor = Color3.fromRGB(190, 35, 50),
     AimSkipForcefield = true, AimMaxLead = 0.35,
@@ -84,7 +85,6 @@ local DefaultConfig = {
     SilentShowFOV = false,
     SilentEnabled = false, SilentKey = Enum.KeyCode.Q, SilentFOV = 120,
     SilentHitChance = 100, SilentBone = "Head", SilentFirstPersonOnly = true,
-    RecoilMultiplier = 1.0,
     EspEnabled = false, EspMode = "Drawing", -- "Drawing" | "Chams" | "Both"
     EspBox = true, EspName = true, EspHealth = true, EspDistance = true,
     EspChams = false, EspChamsColor = Color3.fromRGB(190, 22, 28),
@@ -110,7 +110,7 @@ local function connect(signal, callback)
     return c
 end
 local function notify(message)
-    Fluent:Notify({Title="Blood 2.0", Content=tostring(message), Duration=4})
+    Fluent:Notify({Title="Blood 2.1", Content=tostring(message), Duration=4})
 end
 local function keyName(key)
     if key == Enum.UserInputType.MouseButton1 then return "MB1" end
@@ -304,6 +304,58 @@ local function predict(part)
     return pos + vel * math.clamp(ping + travel, 0, Config.AimMaxLead)
 end
 
+-- Camera lock method recovered from https://pastefy.app/ihYpxG2n/raw.
+-- Shared with aim so camera corrections are not overwritten.
+local RecoilCamera = {active=false, camera=nil, rotationX=0, rotationY=0,
+    focused=true, frames=0, bound=false, lastError=nil}
+local function captureRecoilRotation(camera)
+    RecoilCamera.rotationX, RecoilCamera.rotationY = camera.CFrame:ToEulerAnglesYXZ()
+    RecoilCamera.camera = camera
+end
+local function recoilCanRun(camera)
+    if not running or not Config.AimUseRCS or Config.AimRCSStrength <= 0 then return false end
+    if not camera or not RecoilCamera.focused or UserInputService:GetFocusedTextBox() then return false end
+    if GuiService.MenuIsOpen or camera.CameraType == Enum.CameraType.Scriptable then return false end
+    local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    if Config.RecoilFirstPersonOnly then
+        return (camera.CFrame.Position - camera.Focus.Position).Magnitude < 1
+    end
+    return true
+end
+local function updateRecoilCamera(dt)
+    local camera = Workspace.CurrentCamera
+    local active = recoilCanRun(camera)
+    if not active then
+        RecoilCamera.active = false
+        RecoilCamera.camera = nil
+        return
+    end
+    if not RecoilCamera.active or RecoilCamera.camera ~= camera then captureRecoilRotation(camera) end
+    RecoilCamera.active = true
+    local _, _, roll = camera.CFrame:ToEulerAnglesYXZ()
+    local desired = CFrame.new(camera.CFrame.Position) *
+        CFrame.fromEulerAnglesYXZ(RecoilCamera.rotationX, RecoilCamera.rotationY, roll)
+    local strength = math.clamp(Config.AimRCSStrength, 0, 1)
+    local alpha = 1 - (1 - strength) ^ math.clamp(dt * 60, 0, 6)
+    camera.CFrame = camera.CFrame:Lerp(desired, alpha)
+    RecoilCamera.frames = RecoilCamera.frames + 1
+end
+connect(UserInputService.InputChanged, function(input, processed)
+    if processed or input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+    local camera = Workspace.CurrentCamera
+    if not recoilCanRun(camera) then return end
+    if not RecoilCamera.active or RecoilCamera.camera ~= camera then captureRecoilRotation(camera) end
+    RecoilCamera.active = true
+    local sensitivity = math.clamp(Config.RecoilSensitivity, 0.0001, 0.03)
+    RecoilCamera.rotationY = RecoilCamera.rotationY - input.Delta.X * sensitivity
+    RecoilCamera.rotationX = math.clamp(RecoilCamera.rotationX - input.Delta.Y * sensitivity, math.rad(-89), math.rad(89))
+end)
+connect(UserInputService.WindowFocusReleased, function()
+    RecoilCamera.focused = false; RecoilCamera.active = false; RecoilCamera.camera = nil
+end)
+connect(UserInputService.WindowFocused, function() RecoilCamera.focused = true end)
+
 local function applyDelta(dx, dy, dt)
     local method = Config.AimMethod
     if method == "Hybrid" then
@@ -322,6 +374,7 @@ local function applyDelta(dx, dy, dt)
         local vp = Camera.ViewportSize
         local deg = Camera.FieldOfView / math.max(1, vp.Y)
         Camera.CFrame = Camera.CFrame * CFrame.Angles(math.rad(-dy*deg), math.rad(-dx*deg), 0)
+        if RecoilCamera.active then captureRecoilRotation(Camera) end
     end
 end
 
@@ -387,39 +440,11 @@ end
 -- ============================================================
 -- RCS
 -- ============================================================
-local WeaponBase = setmetatable({}, { __mode = "k" })
-local function writeRecoil(weapon, values, multiplier)
-    local readOnly = isreadonly and isreadonly(weapon)
-    local ok, err = pcall(function()
-        if readOnly and setreadonly then setreadonly(weapon, false) end
-        for key, value in pairs(values) do
-            if type(value) == "number" then weapon[key] = value * multiplier end
-        end
-    end)
-    if readOnly and setreadonly then pcall(setreadonly, weapon, true) end
-    return ok, err
-end
-local recoilApplied = false
-local function applyRCS()
-    if not Config.AimUseRCS then
-        if recoilApplied then
-            for weapon, values in pairs(WeaponBase) do writeRecoil(weapon, values, 1) end
-            recoilApplied = false
-        end
-        return
-    end
-    local mult = 1 - math.clamp(Config.AimRCSStrength, 0, 0.95)
-    for _, v in next, getgc(true) do
-        if typeof(v) == "table" and rawget(v, "FireRate") then
-            local base = WeaponBase[v]
-            if not base then
-                base = { Recoil=v.Recoil, ViewKick=v.ViewKick, GunKick=v.GunKick, CameraKick=v.CameraKick }
-                WeaponBase[v] = base
-            end
-            writeRecoil(v, base, mult)
-            recoilApplied = true
-        end
-    end
+local function recoilReport()
+    return string.format("Camera recoil control: %s\nLate render binding: %s\nCamera updates applied: %d\nStrength: %.0f%%\nMouse sensitivity: %.4f\nFirst-person restriction: %s\nLast error: %s\nThis method controls camera rotation; it does not change spread or weapon animation.",
+        RecoilCamera.active and "active" or "inactive (check toggle, camera mode, focus, menu and character)",
+        tostring(RecoilCamera.bound), RecoilCamera.frames, Config.AimRCSStrength*100,
+        Config.RecoilSensitivity, tostring(Config.RecoilFirstPersonOnly), RecoilCamera.lastError or "none")
 end
 
 -- ============================================================
@@ -763,7 +788,6 @@ connect(RunService.RenderStepped, function(dt)
     if not running then return end
     Camera = Workspace.CurrentCamera
     if not Camera then return end
-    updateAim(dt)
     updateESP()
     updateIndicators()
     local silentActive = Config.SilentEnabled and not UserInputService:GetFocusedTextBox()
@@ -778,9 +802,19 @@ connect(RunService.RenderStepped, function(dt)
     end
 end)
 
-task.spawn(function()
-    while running and task.wait(0.5) do if getgc then pcall(applyRCS) end end
+-- Run after the ordinary camera update; aim then builds on the corrected camera.
+RunService:BindToRenderStep("BloodCameraRecoil", 2000, function(dt)
+    Camera = Workspace.CurrentCamera
+    if not running or not Camera then return end
+    local ok, err = pcall(updateRecoilCamera, dt)
+    if not ok then
+        RecoilCamera.active = false
+        if RecoilCamera.lastError ~= tostring(err) then warn("[Blood recoil] " .. tostring(err)) end
+        RecoilCamera.lastError = tostring(err)
+    end
+    updateAim(dt)
 end)
+RecoilCamera.bound = true
 
 task.spawn(function()
     while running and task.wait(0.5) do pcall(scanSounds) end
@@ -811,7 +845,7 @@ applyBloodTheme()
 
 local Window = Fluent:CreateWindow({
     Title = "Blood",
-    SubTitle = "2.0 | expanded features",
+    SubTitle = "2.1 | camera recoil control",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     Acrylic = false,                -- blur is a detection vector; off by default
@@ -865,8 +899,15 @@ Tabs.Aim:AddToggle("AimPrediction", { Title="Prediction", Default=Config.AimPred
 Tabs.Aim:AddSlider("AimBulletSpeed", { Title="Bullet Speed (0 = hitscan)", Default=Config.AimBulletSpeed, Min=0, Max=5000, Rounding=0, Callback=function(v) Config.AimBulletSpeed=v end })
 
 Tabs.Aim:AddSection("RCS / Silent")
-Tabs.Aim:AddToggle("AimUseRCS", { Title="Enable RCS", Default=Config.AimUseRCS, Callback=function(v) Config.AimUseRCS=v end })
-Tabs.Aim:AddSlider("AimRCSStrength", { Title="RCS Strength", Default=Config.AimRCSStrength, Min=0, Max=0.95, Rounding=2, Callback=function(v) Config.AimRCSStrength=v end })
+Tabs.Aim:AddButton({Title="Camera recoil status", Description="Copies the camera-control status report when clipboard access is available.", Callback=function()
+    local ok, report = pcall(recoilReport)
+    if not ok then report = "Diagnostic error: " .. tostring(report) end
+    warn("[Blood recoil check] " .. report)
+    if setclipboard then pcall(setclipboard, report) end
+    Fluent:Notify({Title="Camera recoil status", Content=report, Duration=20})
+end})
+Tabs.Aim:AddToggle("AimUseRCS", { Title="Enable camera recoil control", Default=Config.AimUseRCS, Callback=function(v) Config.AimUseRCS=v; RecoilCamera.active=false; RecoilCamera.camera=nil end })
+Tabs.Aim:AddSlider("AimRCSStrength", { Title="Recoil control strength (1 = full)", Default=Config.AimRCSStrength, Min=0, Max=1, Rounding=2, Callback=function(v) Config.AimRCSStrength=v end })
 Tabs.Aim:AddToggle("SilentEnabled", { Title="Silent Aim", Default=Config.SilentEnabled, Callback=function(v) Config.SilentEnabled=v end })
 Tabs.Aim:AddSlider("SilentFOV", { Title="Silent FOV", Default=Config.SilentFOV, Min=10, Max=400, Rounding=0, Callback=function(v) Config.SilentFOV=v end })
 Tabs.Aim:AddSlider("SilentHitChance", { Title="Silent Hit %", Default=Config.SilentHitChance, Min=1, Max=100, Rounding=0, Callback=function(v) Config.SilentHitChance=v end })
@@ -940,6 +981,10 @@ toggle(Tabs.Aim,"AimSkipForcefield","Skip protected characters")
 toggle(Tabs.Aim,"AimShowFOV","Show aim FOV")
 toggle(Tabs.Aim,"AimShowTarget","Show target line")
 colorpicker(Tabs.Aim,"AimFOVColor","Aim FOV color")
+Tabs.Aim:AddSection("Camera recoil settings")
+Tabs.Aim:AddParagraph({Title="How this works", Content="Enable in first person. Strength 1 locks camera rotation against kick while mouse input still aims. Match mouse sensitivity below. Spread and weapon animation are separate."})
+slider(Tabs.Aim,"RecoilSensitivity","Recoil-control mouse sensitivity",0.0001,0.03,4)
+toggle(Tabs.Aim,"RecoilFirstPersonOnly","Only control recoil in first person")
 Tabs.Aim:AddSection("Silent aim controls")
 Tabs.Aim:AddKeybind("SilentKey", {Title="Silent aim key", Default=keyName(Config.SilentKey), Mode="Hold", ChangedCallback=function(v) Config.SilentKey=v; Silent.toggled=false end})
 dropdown(Tabs.Aim,"SilentKeyMode","Activation",{"Always","Hold","Toggle"})
@@ -995,7 +1040,8 @@ local function unload()
     for player in pairs(espCache) do destroyESP(player) end
     for player in pairs(chamsCache) do destroyESP(player) end
     for _, item in ipairs(visuals) do pcall(function() item:Remove() end) end
-    for weapon, values in pairs(WeaponBase) do writeRecoil(weapon, values, 1) end
+    RunService:UnbindFromRenderStep("BloodCameraRecoil")
+    RecoilCamera.active = false; RecoilCamera.bound = false; RecoilCamera.camera = nil
     if Silent.restore then pcall(Silent.restore) end
     HiddenESP:Destroy()
     Fluent:Destroy()
@@ -1016,6 +1062,6 @@ for _, preset in ipairs(presets) do
     end})
 end
 Window:SelectTab(1)
-notify("Blood 2.0 loaded. New targeting, FOV, health bars, tracers and sound cue controls are available.")
+notify("Blood 2.1 loaded. Camera recoil control is available in Aim. Enable it in first person and set strength to 1 for full control.")
 if not Drawing then notify("Drawing API unavailable: FOV, boxes, bars and tracers need Drawing support. Chams and sound markers remain available.") end
 if not silentReady or not Silent.installed then notify("Silent aim hook unavailable in this environment."); warn(silentError or "Missing hook APIs") end
