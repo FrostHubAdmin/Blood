@@ -2,7 +2,7 @@ local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/
 local environment = getgenv and getgenv() or _G
 if type(environment.BloodUnload) == "function" then pcall(environment.BloodUnload) end
 
--- Blood 2.2.3 - rebuilt camera aim and focused controls
+-- Blood 2.3 - RoSiege body adapter and rebuilt input aim
 -- language: Luau, file: Blood.lua, target: Roblox executor (Fluent UI)
 -- Camera aim, recoil, config, external ESP and sound ESP.
 
@@ -67,12 +67,8 @@ end
 -- ============================================================
 local DefaultConfig = {
     AimEnabled = false, AimKey = Enum.UserInputType.MouseButton2, AimKeyMode = "Hold",
-    AimFOV = 90, AimBone = "Head", AimSticky = true, AimMaxDistance = 400,
-    AimResponse = 90, AimTurnSpeed = 240, AimDelay = 80,
-    AimWallCheck = true, AimTeamCheck = true, AimIgnoreFriends = true,
-    AimPrediction = false, AimLeadTime = 0.08,
-    AimShowFOV = true, AimShowTarget = true, AimFOVColor = Color3.fromRGB(190, 35, 50),
-    AimSkipForcefield = true,
+    AimFOV = 90, AimBone = "Head", AimSmoothing = 3,
+    AimWallCheck = true, AimShowFOV = true, AimFOVColor = Color3.fromRGB(190, 35, 50),
     AimUseRCS = false, AimRCSStrength = 1,
     RecoilSensitivity = 0.008, RecoilFirstPersonOnly = true,
     EspEnabled = false, EspMode = "Drawing", -- "Drawing" | "Chams" | "Both"
@@ -119,7 +115,7 @@ local function connect(signal, callback)
     return c
 end
 local function notify(message)
-    Fluent:Notify({Title="Blood 2.2.3", Content=tostring(message), Duration=4})
+    Fluent:Notify({Title="Blood 2.3", Content=tostring(message), Duration=4})
 end
 local function keyName(key)
     if key == Enum.UserInputType.MouseButton1 then return "MouseLeft" end
@@ -201,6 +197,14 @@ local function loadConfig(name)
             setConfigValue(k, v)
         end
     end
+    if Config.AimBone == "UpperTorso" or Config.AimBone == "HumanoidRootPart" then
+        Config.AimBone = "Torso"
+    elseif Config.AimBone ~= "Head" and Config.AimBone ~= "Torso" then
+        Config.AimBone = "Head"
+    end
+    if Config.AimKeyMode ~= "Hold" and Config.AimKeyMode ~= "Toggle" and Config.AimKeyMode ~= "Always" then
+        Config.AimKeyMode = "Hold"
+    end
     syncOptions()
     return true
 end
@@ -226,148 +230,236 @@ pcall(function()
 end)
 
 -- ============================================================
--- CAMERA AIM
+-- ROSIEGE AIM
 -- ============================================================
-local Aim = {target=nil, part=nil, acquire=0, toggled=false, status="Off"}
+-- Aim reads the same body registry and renamed-head resolver as the supplied reference.
+local Aim = {
+    target = nil, model = nil, part = nil, toggled = false, status = "Off",
+    remainder = Vector2.zero, lastMethod = "none",
+}
 local function resetAim(reason)
-    Aim.target=nil; Aim.part=nil; Aim.acquire=0; Aim.status=reason
+    Aim.target = nil
+    Aim.model = nil
+    Aim.part = nil
+    Aim.remainder = Vector2.zero
+    Aim.status = reason
 end
 
-local friends = {}
-local function isFriend(player)
-    local entry = friends[player]
-    if entry and (entry.pending or not entry.retryAt or os.clock() < entry.retryAt) then return entry.value end
-    -- An unavailable friendship service must not classify every player as a friend forever.
-    entry = {value=false, pending=true}; friends[player] = entry
-    task.spawn(function()
-        local ok, value = pcall(function() return LocalPlayer:IsFriendsWithAsync(player.UserId) end)
-        if not ok then ok, value = pcall(function() return LocalPlayer:IsFriendsWith(player.UserId) end) end
-        entry.pending=false
-        if ok then entry.value = value == true
-        else entry.retryAt=os.clock()+15 end
+local AimWorld = {bodyIndex = nil, rules = nil, mode = "loading", error = nil}
+local function loadAimWorld()
+    local combat = game:GetService("ReplicatedStorage"):FindFirstChild("Combat")
+    if not combat then
+        AimWorld.mode = "standard characters"
+        return
+    end
+    local indexModule = combat:FindFirstChild("BodyIndex")
+    local rulesModule = combat:FindFirstChild("Rules")
+    AimWorld.mode = "RoSiege loading"
+    if not indexModule or not rulesModule then
+        AimWorld.error = "Combat.BodyIndex or Combat.Rules is missing"
+        return
+    end
+    local ok, index, rules = pcall(function()
+        return require(indexModule), require(rulesModule)
     end)
-    return entry.value
+    if not running then return end
+    if not ok then AimWorld.error = tostring(index); return end
+    if type(index) ~= "table" or type(index.folder) ~= "function" or type(index.ownerOf) ~= "function"
+        or type(rules) ~= "table" or type(rules.Head) ~= "function" then
+        AimWorld.error = "Combat body/head APIs do not match the reference"
+        return
+    end
+    AimWorld.bodyIndex = index
+    AimWorld.rules = rules
+    AimWorld.mode = "RoSiege bodies"
+    AimWorld.error = nil
 end
 
-local function getAimPart(char)
-    if Config.AimBone == "Nearest" then
-        local best, distance
-        for _, name in ipairs({"Head", "UpperTorso", "Torso", "HumanoidRootPart"}) do
-            local part = char:FindFirstChild(name)
-            if part and part:IsA("BasePart") then
-                local point, on = Camera:WorldToViewportPoint(part.Position)
-                local d = (Vector2.new(point.X, point.Y) - origin()).Magnitude
-                if on and (not distance or d < distance) then best, distance = part, d end
+local teamCache = {}
+local function sideMembers(side)
+    local raw = Workspace:GetAttribute("OV_T" .. side)
+    local cached = teamCache[side]
+    if cached and cached.raw == raw then return cached.members end
+    local members = {}
+    if type(raw) == "string" then
+        local ok, values = pcall(HttpService.JSONDecode, HttpService, raw)
+        if ok and type(values) == "table" then
+            if #values > 0 then
+                for _, userId in pairs(values) do
+                    local id = tonumber(userId)
+                    if id then members[id] = true end
+                end
+            else
+                for userId, included in pairs(values) do
+                    local id = tonumber(userId)
+                    if id and included ~= false then members[id] = true end
+                end
             end
         end
-        return best
     end
-    local preferred = char:FindFirstChild(Config.AimBone)
-    if not preferred and Config.AimBone == "UpperTorso" then preferred = char:FindFirstChild("Torso") end
-    return preferred or char:FindFirstChild("Head")
-        or char:FindFirstChild("HumanoidRootPart")
+    teamCache[side] = {raw = raw, members = members}
+    return members
 end
 
-local function isValid(p, char, part)
-    if p == LocalPlayer then return false, "self" end
-    if not char then return false, "no character" end
-    if not part or not part:IsA("BasePart") then return false, "no aim part" end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then return false, "dead/no humanoid" end
-    if Config.AimSkipForcefield and char:FindFirstChildOfClass("ForceField") then return false, "protected" end
-    local teamCheck = Config.AimTeamCheck
-    local ignoreFriends = Config.AimIgnoreFriends
-    if teamCheck and not p.Neutral and not LocalPlayer.Neutral and p.Team and LocalPlayer.Team
-        and p.Team == LocalPlayer.Team then return false, "same team" end
-    if ignoreFriends then
-        if isFriend(p) then return false, "friend" end
+local function localSide()
+    local side = tonumber(LocalPlayer:GetAttribute("OVSide"))
+    if side == 1 or side == 2 then return side end
+    for candidate = 1, 2 do
+        if sideMembers(candidate)[LocalPlayer.UserId] then return candidate end
     end
-    return true
+    return nil
 end
 
-local function visible(char, part)
+local function liveHumanoid(model)
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    return hum and hum.Health > 0 and hum or nil
+end
+
+local function aimBodies()
+    local bodies = {}
+    local ownBody
+    if AimWorld.bodyIndex then
+        local ok, folder = pcall(AimWorld.bodyIndex.folder)
+        if not ok or typeof(folder) ~= "Instance" then
+            return bodies, nil, "BodyIndex folder unavailable"
+        end
+        local side = localSide()
+        local allies = side and sideMembers(side)
+        for _, model in ipairs(folder:GetChildren()) do
+            if model:IsA("Model") then
+                local ownerOK, owner = pcall(AimWorld.bodyIndex.ownerOf, model)
+                if ownerOK then
+                    if owner == LocalPlayer then
+                        ownBody = model
+                    else
+                        table.insert(bodies, {
+                            model = model, owner = owner,
+                            ally = owner and allies and allies[owner.UserId] == true or false,
+                        })
+                    end
+                end
+            end
+        end
+    elseif AimWorld.mode == "standard characters" then
+        ownBody = LocalPlayer.Character
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer and player.Character then
+                table.insert(bodies, {
+                    model = player.Character, owner = player,
+                    ally = not player.Neutral and not LocalPlayer.Neutral and player.Team ~= nil
+                        and player.Team == LocalPlayer.Team,
+                })
+            end
+        end
+    else
+        return bodies, nil, AimWorld.error or "Waiting for Combat body/head APIs"
+    end
+    return bodies, ownBody
+end
+
+local function aimHead(model)
+    if AimWorld.rules then
+        local ok, head = pcall(AimWorld.rules.Head, model)
+        if ok and typeof(head) == "Instance" and head:IsA("BasePart") and head:IsDescendantOf(model) then
+            return head
+        end
+    end
+    local head = model:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then return head end
+    return nil
+end
+
+local function getAimPart(model)
+    if Config.AimBone == "Torso" then
+        local torso = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
+        if torso and torso:IsA("BasePart") then return torso end
+    end
+    -- A missing head is a diagnostic condition, never a guess at the root's position.
+    return aimHead(model)
+end
+
+-- ESP keeps its existing helper. Aim can also exclude the game's actual local body.
+local function visible(model, part, ownBody)
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
+    params.RespectCanCollide = false
     local excluded = {Camera}
     if LocalPlayer.Character then table.insert(excluded, LocalPlayer.Character) end
+    if ownBody and ownBody ~= LocalPlayer.Character then table.insert(excluded, ownBody) end
     params.FilterDescendantsInstances = excluded
     local hit = Workspace:Raycast(Camera.CFrame.Position, part.Position - Camera.CFrame.Position, params)
-    return not hit or hit.Instance:IsDescendantOf(char)
+    return not hit or hit.Instance:IsDescendantOf(model)
 end
 
-local function targetCandidate(player)
-    local char = player.Character
-    local part = char and getAimPart(char)
-    local valid, reason = isValid(player, char, part)
-    if not valid then return nil, reason end
-    local distance = (part.Position - Camera.CFrame.Position).Magnitude
-    if distance > configNumber("AimMaxDistance", 50, 2000) then return nil, "out of range" end
+local function aimCandidate(body, ownBody)
+    if not body.model.Parent then return nil, "removed body" end
+    if body.ally then return nil, "teammate" end
+    if not liveHumanoid(body.model) then return nil, "dead body" end
+    local part = getAimPart(body.model)
+    if not part then return nil, "head/torso unavailable" end
     local point, onScreen = Camera:WorldToViewportPoint(part.Position)
     if not onScreen or point.Z <= 0 then return nil, "off screen" end
-    local pixels = (Vector2.new(point.X, point.Y) - origin()).Magnitude
-    if pixels > configNumber("AimFOV", 10, 400) then return nil, "outside radius" end
-    -- Raycast only after the cheap filters pass.
-    if Config.AimWallCheck and not visible(char, part) then return nil, "blocked by geometry" end
-    return part, pixels
+    local delta = Vector2.new(point.X, point.Y) - origin()
+    local distance = delta.Magnitude
+    if distance > configNumber("AimFOV", 10, 400) then return nil, "outside circle" end
+    if Config.AimWallCheck and not visible(body.model, part, ownBody) then return nil, "obstructed" end
+    return {
+        model = body.model, owner = body.owner, part = part, delta = delta, score = distance,
+        name = body.owner and body.owner.DisplayName or body.model.Name,
+    }
 end
 
 local function selectTarget(ignoreLock)
-    if not ignoreLock and Config.AimSticky and Aim.target then
-        local part = targetCandidate(Aim.target)
-        if part then return Aim.target, part end
+    local bodies, ownBody, errorMessage = aimBodies()
+    if errorMessage then Aim.scanSummary = errorMessage; return nil end
+    if ownBody then
+        local hum = ownBody:FindFirstChildOfClass("Humanoid")
+        if hum and hum.Health <= 0 then Aim.scanSummary = "Local fighter is dead"; return nil end
     end
-    local best, bestPart, bestScore
-    local counts, scanned, eligible = {}, 0, 0
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player == LocalPlayer then continue end
-        scanned=scanned+1
-        local part, score = targetCandidate(player)
-        if part then eligible=eligible+1
-        else counts[score or "unknown"]=(counts[score or "unknown"] or 0)+1 end
-        if part and (not bestScore or score < bestScore or
-            (score == bestScore and player.UserId < best.UserId)) then
-            best, bestPart, bestScore = player, part, score
+    local best, locked, counts = nil, nil, {}
+    local eligible = 0
+    for _, body in ipairs(bodies) do
+        local candidate, reason = aimCandidate(body, ownBody)
+        if candidate then
+            eligible += 1
+            if candidate.model == Aim.model then locked = candidate end
+            if not best or candidate.score < best.score then best = candidate end
+        else
+            counts[reason] = (counts[reason] or 0) + 1
         end
     end
-    local reasons={}
-    for reason,count in pairs(counts) do table.insert(reasons,reason .. ": " .. count) end
+    local reasons = {}
+    for reason, count in pairs(counts) do table.insert(reasons, reason .. " " .. count) end
     table.sort(reasons)
-    Aim.scanSummary=string.format("Other players: %d | Eligible: %d",scanned,eligible)
-    if #reasons>0 then Aim.scanSummary=Aim.scanSummary .. "\n" .. table.concat(reasons, "; ") end
-    return best, bestPart
+    Aim.scanSummary = string.format("%d bodies / %d eligible", #bodies, eligible)
+    if #reasons > 0 then Aim.scanSummary ..= "\n" .. table.concat(reasons, ", ") end
+    if locked and not ignoreLock then return locked end
+    return best
+end
+
+local function aimBlend(dt)
+    local smoothing = configNumber("AimSmoothing", 1, 20)
+    return 1 - (1 - 1 / smoothing) ^ math.clamp(dt * 60, 0, 6)
 end
 
 local function acquisitionReport()
-    Camera=Workspace.CurrentCamera
+    Camera = Workspace.CurrentCamera
     if not Camera then return "Camera unavailable" end
-    local target=selectTarget(true)
-    return string.format("Aim status: %s\nActivation: %s / %s\nRadius: %.0f px | Range: %.0f studs\nTeam filter: %s | Friend filter: %s | Visibility filter: %s\n%s\nCandidate now: %s\nSmoothing: %.0f ms (0 = snap)\nPrediction enabled: %s\nLast tracked part: %s\nLast vertical prediction offset: %.3f studs\nLast angular error immediately after correction: %s\nIn free-for-all, try Exclude teammates OFF if the report says same team.",
-        Aim.status,Config.AimKeyMode,keyName(Config.AimKey),configNumber("AimFOV",10,400),
-        configNumber("AimMaxDistance",50,2000),tostring(Config.AimTeamCheck),tostring(Config.AimIgnoreFriends),
-        tostring(Config.AimWallCheck),Aim.scanSummary or "No scan",target and target.DisplayName or "none",
-        configNumber("AimResponse",0,300),tostring(Config.AimPrediction),Aim.lastPartName or "no sample",
-        Aim.lastLeadY or 0,Aim.lastAngleError and string.format("%.3f degrees",Aim.lastAngleError) or "no sample")
+    local candidate = selectTarget(true)
+    return string.format("Blood aim 2.3\nStatus: %s\nModel source: %s\nActivation: %s / %s\nRadius: %.0f px\nSmoothing: %.1f (1 = immediate)\n%s\nCandidate: %s\nResolved part: %s\nLast control method: %s\nAdapter error: %s",
+        Aim.status, AimWorld.mode, Config.AimKeyMode, keyName(Config.AimKey),
+        configNumber("AimFOV", 10, 400), configNumber("AimSmoothing", 1, 20),
+        Aim.scanSummary or "No scan", candidate and candidate.name or "none",
+        candidate and candidate.part.Name or "none", Aim.lastMethod, AimWorld.error or "none")
 end
 
-local function predict(part)
-    if not Config.AimPrediction then return part.Position end
-    -- Manual lead only: do not guess weapon ballistics or add network ping.
-    local velocity = part.AssemblyLinearVelocity or Vector3.zero
-    if velocity.X ~= velocity.X or velocity.Y ~= velocity.Y or velocity.Z ~= velocity.Z
-        or velocity.Magnitude == math.huge then return part.Position end
-    return part.Position + velocity * configNumber("AimLeadTime", 0, 0.25)
-end
-
-local function trackingAlpha(angle, dt)
-    if dt <= 0 or angle <= 0 then return 0 end
-    local response = configNumber("AimResponse", 0, 300)
-    if response == 0 then return 1 end
-    -- Response is a half-life in milliseconds, independent of frame rate.
-    local halfLife = response / 1000
-    local alpha = 1 - math.exp(-math.log(2) * dt / halfLife)
-    local limit = math.rad(configNumber("AimTurnSpeed", 30, 720)) * dt
-    return math.min(alpha, limit / angle, 1)
-end
+task.spawn(function()
+    while running do
+        loadAimWorld()
+        if AimWorld.bodyIndex then return end
+        task.wait(5)
+    end
+end)
 
 -- Camera lock method recovered from https://pastefy.app/ihYpxG2n/raw.
 -- Shared with aim so camera corrections are not overwritten.
@@ -428,51 +520,58 @@ connect(UserInputService.WindowFocusReleased, function()
 end)
 connect(UserInputService.WindowFocused, function() RecoilCamera.focused = true end)
 
-local function applyDelta(aimPosition, dt)
-    local frame = Camera.CFrame
-    local offset = aimPosition - frame.Position
-    if offset.Magnitude < 0.001 then return end
-    local angle = math.acos(math.clamp(frame.LookVector:Dot(offset.Unit), -1, 1))
-    local alpha = trackingAlpha(angle, dt)
+local function applyDelta(candidate, dt)
+    local alpha = aimBlend(dt)
     if alpha <= 0 then return end
-    local _, _, roll = frame:ToEulerAnglesYXZ()
-    local desired = CFrame.lookAt(frame.Position, aimPosition) * CFrame.Angles(0, 0, roll)
-    Camera.CFrame = frame:Lerp(desired, alpha)
-    Aim.lastAngleError = math.deg(math.acos(math.clamp(Camera.CFrame.LookVector:Dot(offset.Unit), -1, 1)))
-    if RecoilCamera.active then captureRecoilRotation(Camera) end
+    if not RecoilCamera.active and type(mousemoverel) == "function" then
+        local movement = candidate.delta * alpha + Aim.remainder
+        local dx = math.round(movement.X)
+        local dy = math.round(movement.Y)
+        Aim.remainder = movement - Vector2.new(dx, dy)
+        if dx ~= 0 or dy ~= 0 then mousemoverel(dx, dy) end
+        Aim.lastMethod = "mouse input"
+    else
+        -- Share the existing recoil baseline when it controls the camera.
+        local frame = Camera.CFrame
+        if (candidate.part.Position - frame.Position).Magnitude < 0.001 then return end
+        local _, _, roll = frame:ToEulerAnglesYXZ()
+        local goal = CFrame.lookAt(frame.Position, candidate.part.Position) * CFrame.Angles(0, 0, roll)
+        Camera.CFrame = frame:Lerp(goal, alpha)
+        if RecoilCamera.active then captureRecoilRotation(Camera) end
+        Aim.remainder = Vector2.zero
+        Aim.lastMethod = RecoilCamera.active and "camera + recoil" or "camera fallback"
+    end
 end
 
 local function updateAim(dt)
     if not Config.AimEnabled then resetAim("Off"); return end
-    if not RecoilCamera.focused then resetAim("Paused: window unfocused"); return end
+    if not RecoilCamera.focused then resetAim("Paused — game unfocused"); return end
     if UserInputService:GetFocusedTextBox() or GuiService.MenuIsOpen then
-        resetAim("Paused: menu or text input"); Aim.toggled=false; return
+        resetAim("Paused — menu or typing")
+        Aim.toggled = false
+        return
     end
-    if Camera.CameraType == Enum.CameraType.Scriptable then resetAim("Paused: scripted camera"); return end
-    local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then resetAim("Paused: character unavailable"); return end
-    local active = Config.AimKeyMode == "Always" or Config.AimKeyMode == "Toggle" and Aim.toggled
-        or (Config.AimKeyMode ~= "Toggle" and keyDown(Config.AimKey))
+    if Camera.CameraType == Enum.CameraType.Scriptable then resetAim("Paused — scripted camera"); return end
+    local mode = Config.AimKeyMode
+    local active = mode == "Always" or mode == "Toggle" and Aim.toggled or mode == "Hold" and keyDown(Config.AimKey)
     if not active then
-        resetAim("Ready: " .. (Config.AimKeyMode == "Toggle" and "press " or "hold ") .. keyName(Config.AimKey)); return
+        resetAim((mode == "Toggle" and "Press " or "Hold ") .. keyName(Config.AimKey))
+        return
     end
-    local target, part = selectTarget()
-    if not target then resetAim("No target\n" .. (Aim.scanSummary or "No scan")); return end
-    local now = os.clock()
-    if target ~= Aim.target or part ~= Aim.part then
-        Aim.target=target; Aim.part=part; Aim.acquire=now
+    if UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+        resetAim("Ready — enter first person / lock the mouse")
+        return
     end
-    if configNumber("AimResponse", 0, 300) > 0 and now - Aim.acquire < configNumber("AimDelay", 0, 300) / 1000 then
-        Aim.status="Acquiring: " .. target.DisplayName; return
-    end
-    local aimPosition = predict(part)
-    Aim.lastPartName = part.Name
-    Aim.lastLeadY = aimPosition.Y - part.Position.Y
-    local point, onScreen = Camera:WorldToViewportPoint(aimPosition)
-    if not onScreen or point.Z <= 0 then resetAim("Searching: aim point off screen"); return end
-    Aim.status="Tracking: " .. target.DisplayName
-    applyDelta(aimPosition, math.clamp(dt, 0, 0.1))
+    local candidate = selectTarget()
+    if not candidate then resetAim(Aim.scanSummary or "Searching"); return end
+    if Aim.model ~= candidate.model then Aim.remainder = Vector2.zero end
+    Aim.model = candidate.model
+    Aim.target = candidate.owner
+    Aim.part = candidate.part
+    applyDelta(candidate, math.clamp(dt, 0, 0.1))
+    Aim.status = "Tracking " .. candidate.name .. "\n" .. Aim.lastMethod
 end
+
 
 -- ============================================================
 -- RCS
@@ -731,7 +830,7 @@ local function draw(kind)
     if ok then item.Transparency = 1; table.insert(visuals, item); return item end
     return nil
 end
-local fovCircle, targetLine = draw("Circle"), draw("Line")
+local fovCircle, targetDot = draw("Circle"), draw("Circle")
 local function updateIndicators()
     for _, item in ipairs(visuals) do item.Visible = false end
     local center = origin()
@@ -741,10 +840,13 @@ local function updateIndicators()
         fovCircle.Visible=true
     end
     local part = Aim.part
-    if targetLine and Config.AimShowTarget and part then
-        local point, on = Camera:WorldToViewportPoint(predict(part))
-        targetLine.From = center; targetLine.To = Vector2.new(point.X, point.Y)
-        targetLine.Color = Config.EspTargetColor; targetLine.Thickness = 1; targetLine.Visible = on
+    if targetDot and Config.AimEnabled and part and part.Parent then
+        local point, onScreen = Camera:WorldToViewportPoint(part.Position)
+        targetDot.Position = Vector2.new(point.X, point.Y)
+        targetDot.Radius = 3
+        targetDot.Color = Config.AimFOVColor
+        targetDot.Filled = true
+        targetDot.Visible = onScreen and point.Z > 0
     end
 end
 connect(RunService.RenderStepped, function(dt)
@@ -790,7 +892,6 @@ connect(Players.PlayerRemoving, function(player)
     destroyESP(player)
     if soundMarkers[player] then soundMarkers[player]:Destroy(); soundMarkers[player] = nil end
     soundLast[player] = nil
-    friends[player] = nil
     if Aim.target == player then resetAim("Searching: target left") end
 end)
 
@@ -802,7 +903,7 @@ applyBloodTheme()
 
 local Window = Fluent:CreateWindow({
     Title = "Blood",
-    SubTitle = "2.2.3 | compact aim",
+    SubTitle = "2.3 | RoSiege aim",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     Acrylic = false,                -- blur is a detection vector; off by default
@@ -855,9 +956,9 @@ end})
 local aimStatus = Tabs.Aim:AddParagraph({Title="Status", Content="Off"})
 Tabs.Aim:AddSection("Tracking")
 slider(Tabs.Aim,"AimFOV","Aim radius (pixels)",10,400)
-slider(Tabs.Aim,"AimResponse","Smoothing (0 = instant snap)",0,300)
-dropdown(Tabs.Aim,"AimBone","Aim point",{"Head","UpperTorso","Torso","HumanoidRootPart","Nearest"})
-toggle(Tabs.Aim,"AimTeamCheck","Exclude teammates")
+slider(Tabs.Aim,"AimSmoothing","Smoothing (1 = immediate)",1,20,1)
+dropdown(Tabs.Aim,"AimBone","Aim point",{"Head","Torso"})
+toggle(Tabs.Aim,"AimWallCheck","Visible targets only")
 toggle(Tabs.Aim,"AimShowFOV","Show aim circle")
 
 Tabs.Recoil:AddSection("Camera recoil control")
@@ -998,5 +1099,5 @@ end
 environment.BloodUnload = unload
 Tabs.Config:AddButton({Title="Unload Blood", Callback=unload})
 Window:SelectTab(1)
-notify("Blood 2.2.3 loaded. Aim controls simplified. Diagnostics and aim reset are in Config.")
+notify("Blood 2.3 loaded. Aim uses RoSiege body/head lookup. Diagnostics and aim reset are in Config.")
 if not Drawing then notify("Drawing API unavailable: FOV, boxes, bars and tracers need Drawing support. Chams and sound markers remain available.") end
