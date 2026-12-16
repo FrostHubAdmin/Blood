@@ -2,7 +2,7 @@ local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/
 local environment = getgenv and getgenv() or _G
 if type(environment.BloodUnload) == "function" then pcall(environment.BloodUnload) end
 
--- Blood 2.2 - rebuilt camera aim and focused controls
+-- Blood 2.2.1 - rebuilt camera aim and focused controls
 -- language: Luau, file: Blood.lua, target: Roblox executor (Fluent UI)
 -- Camera aim, recoil, config, external ESP and sound ESP.
 
@@ -119,7 +119,7 @@ local function connect(signal, callback)
     return c
 end
 local function notify(message)
-    Fluent:Notify({Title="Blood 2.2", Content=tostring(message), Duration=4})
+    Fluent:Notify({Title="Blood 2.2.1", Content=tostring(message), Duration=4})
 end
 local function keyName(key)
     if key == Enum.UserInputType.MouseButton1 then return "MouseLeft" end
@@ -192,7 +192,8 @@ local function loadConfig(name)
             pcall(function()
                 local enumType = Enum[v.enumType:gsub("^Enum%.", "")]
                 local item = enumType[v.name]
-                if item.EnumType == Enum.KeyCode or item.EnumType == Enum.UserInputType then Config[k] = item end
+                if k == "AimKey" then setAimKey(item)
+                elseif item.EnumType == Enum.KeyCode or item.EnumType == Enum.UserInputType then Config[k] = item end
             end)
         elseif type(v) == "table" and v.__color then
             Config[k] = Color3.new(v.r, v.g, v.b)
@@ -235,14 +236,17 @@ end
 local friends = {}
 local function isFriend(player)
     local entry = friends[player]
-    if entry then return entry.value end
-    -- Exclude unresolved entries while the asynchronous friendship lookup runs.
-    entry = {value=true}; friends[player] = entry
+    if entry and (entry.pending or not entry.retryAt or os.clock() < entry.retryAt) then return entry.value end
+    -- An unavailable friendship service must not classify every player as a friend forever.
+    entry = {value=false, pending=true}; friends[player] = entry
     task.spawn(function()
-        local ok, value = pcall(function() return LocalPlayer:IsFriendsWith(player.UserId) end)
-        if ok then entry.value = value end
+        local ok, value = pcall(function() return LocalPlayer:IsFriendsWithAsync(player.UserId) end)
+        if not ok then ok, value = pcall(function() return LocalPlayer:IsFriendsWith(player.UserId) end) end
+        entry.pending=false
+        if ok then entry.value = value == true
+        else entry.retryAt=os.clock()+15 end
     end)
-    return true
+    return entry.value
 end
 
 local function getAimPart(char)
@@ -265,15 +269,18 @@ local function getAimPart(char)
 end
 
 local function isValid(p, char, part)
-    if p == LocalPlayer or not char or not part or not part:IsA("BasePart") then return false end
+    if p == LocalPlayer then return false, "self" end
+    if not char then return false, "no character" end
+    if not part or not part:IsA("BasePart") then return false, "no aim part" end
     local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then return false end
-    if Config.AimSkipForcefield and char:FindFirstChildOfClass("ForceField") then return false end
+    if not hum or hum.Health <= 0 then return false, "dead/no humanoid" end
+    if Config.AimSkipForcefield and char:FindFirstChildOfClass("ForceField") then return false, "protected" end
     local teamCheck = Config.AimTeamCheck
     local ignoreFriends = Config.AimIgnoreFriends
-    if teamCheck and p.Team and LocalPlayer.Team and p.Team == LocalPlayer.Team then return false end
+    if teamCheck and not p.Neutral and not LocalPlayer.Neutral and p.Team and LocalPlayer.Team
+        and p.Team == LocalPlayer.Team then return false, "same team" end
     if ignoreFriends then
-        if isFriend(p) then return false end
+        if isFriend(p) then return false, "friend" end
     end
     return true
 end
@@ -291,32 +298,53 @@ end
 local function targetCandidate(player)
     local char = player.Character
     local part = char and getAimPart(char)
-    if not isValid(player, char, part) then return nil end
+    local valid, reason = isValid(player, char, part)
+    if not valid then return nil, reason end
     local distance = (part.Position - Camera.CFrame.Position).Magnitude
-    if distance > configNumber("AimMaxDistance", 50, 2000) then return nil end
+    if distance > configNumber("AimMaxDistance", 50, 2000) then return nil, "out of range" end
     local point, onScreen = Camera:WorldToViewportPoint(part.Position)
-    if not onScreen or point.Z <= 0 then return nil end
+    if not onScreen or point.Z <= 0 then return nil, "off screen" end
     local pixels = (Vector2.new(point.X, point.Y) - origin()).Magnitude
-    if pixels > configNumber("AimFOV", 10, 400) then return nil end
+    if pixels > configNumber("AimFOV", 10, 400) then return nil, "outside radius" end
     -- Raycast only after the cheap filters pass.
-    if Config.AimWallCheck and not visible(char, part) then return nil end
+    if Config.AimWallCheck and not visible(char, part) then return nil, "blocked by geometry" end
     return part, pixels
 end
 
-local function selectTarget()
-    if Config.AimSticky and Aim.target then
+local function selectTarget(ignoreLock)
+    if not ignoreLock and Config.AimSticky and Aim.target then
         local part = targetCandidate(Aim.target)
         if part then return Aim.target, part end
     end
     local best, bestPart, bestScore
+    local counts, scanned, eligible = {}, 0, 0
     for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        scanned=scanned+1
         local part, score = targetCandidate(player)
+        if part then eligible=eligible+1
+        else counts[score or "unknown"]=(counts[score or "unknown"] or 0)+1 end
         if part and (not bestScore or score < bestScore or
             (score == bestScore and player.UserId < best.UserId)) then
             best, bestPart, bestScore = player, part, score
         end
     end
+    local reasons={}
+    for reason,count in pairs(counts) do table.insert(reasons,reason .. ": " .. count) end
+    table.sort(reasons)
+    Aim.scanSummary=string.format("Other players: %d | Eligible: %d",scanned,eligible)
+    if #reasons>0 then Aim.scanSummary=Aim.scanSummary .. "\n" .. table.concat(reasons, "; ") end
     return best, bestPart
+end
+
+local function acquisitionReport()
+    Camera=Workspace.CurrentCamera
+    if not Camera then return "Camera unavailable" end
+    local target=selectTarget(true)
+    return string.format("Aim status: %s\nActivation: %s / %s\nRadius: %.0f px | Range: %.0f studs\nTeam filter: %s | Friend filter: %s | Visibility filter: %s\n%s\nCandidate now: %s\nIn free-for-all, try Exclude teammates OFF if the report says same team. Friendship checks that fail are retried; unknown friendship is not treated as a confirmed friend.",
+        Aim.status,Config.AimKeyMode,keyName(Config.AimKey),configNumber("AimFOV",10,400),
+        configNumber("AimMaxDistance",50,2000),tostring(Config.AimTeamCheck),tostring(Config.AimIgnoreFriends),
+        tostring(Config.AimWallCheck),Aim.scanSummary or "No scan",target and target.DisplayName or "none")
 end
 
 local function predict(part)
@@ -418,11 +446,13 @@ local function updateAim(dt)
     if Camera.CameraType == Enum.CameraType.Scriptable then resetAim("Paused: scripted camera"); return end
     local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
     if not hum or hum.Health <= 0 then resetAim("Paused: character unavailable"); return end
-    local active = Config.AimKeyMode == "Toggle" and Aim.toggled
+    local active = Config.AimKeyMode == "Always" or Config.AimKeyMode == "Toggle" and Aim.toggled
         or (Config.AimKeyMode ~= "Toggle" and keyDown(Config.AimKey))
-    if not active then resetAim("Ready: activate aim"); return end
+    if not active then
+        resetAim("Ready: " .. (Config.AimKeyMode == "Toggle" and "press " or "hold ") .. keyName(Config.AimKey)); return
+    end
     local target, part = selectTarget()
-    if not target then resetAim("Searching: no valid target in radius"); return end
+    if not target then resetAim("No target\n" .. (Aim.scanSummary or "No scan")); return end
     local now = os.clock()
     if target ~= Aim.target or part ~= Aim.part then
         Aim.target=target; Aim.part=part; Aim.acquire=now
@@ -765,7 +795,7 @@ applyBloodTheme()
 
 local Window = Fluent:CreateWindow({
     Title = "Blood",
-    SubTitle = "2.2 | rebuilt aim",
+    SubTitle = "2.2.1 | rebuilt aim",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     Acrylic = false,                -- blur is a detection vector; off by default
@@ -813,10 +843,17 @@ end})
 Tabs.Aim:AddKeybind("AimKey", {Title="Activation key", Default=keyName(Config.AimKey), Mode="Hold", ChangedCallback=function(v)
     setAimKey(v); Aim.toggled=false; resetAim("Ready")
 end})
-Tabs.Aim:AddDropdown("AimKeyMode", {Title="Activation", Values={"Hold","Toggle"}, Default=table.find({"Hold","Toggle"},Config.AimKeyMode) or 1, Callback=function(v)
+Tabs.Aim:AddDropdown("AimKeyMode", {Title="Activation", Values={"Hold","Toggle","Always"}, Default=table.find({"Hold","Toggle","Always"},Config.AimKeyMode) or 1, Callback=function(v)
     setConfigValue("AimKeyMode",v); Aim.toggled=false; resetAim("Ready")
 end})
 local aimStatus = Tabs.Aim:AddParagraph({Title="Status", Content="Off"})
+Tabs.Aim:AddButton({Title="Copy target acquisition report",Callback=function()
+    local ok,report=pcall(acquisitionReport)
+    if not ok then report="Aim diagnostic error: " .. tostring(report) end
+    warn("[Blood aim check] " .. report)
+    if setclipboard then pcall(setclipboard,report) end
+    Fluent:Notify({Title="Target acquisition",Content=report,Duration=20})
+end})
 Tabs.Aim:AddSection("Tracking")
 slider(Tabs.Aim,"AimFOV","Aim radius (pixels)",10,400)
 slider(Tabs.Aim,"AimResponse","Smoothing (ms; lower is faster)",10,300)
@@ -970,5 +1007,5 @@ end
 environment.BloodUnload = unload
 Tabs.Config:AddButton({Title="Unload Blood", Callback=unload})
 Window:SelectTab(1)
-notify("Blood 2.2 loaded. Aim has been rebuilt. Recoil control is now in its own tab.")
+notify("Blood 2.2.1 loaded. Aim has been rebuilt. Recoil control is now in its own tab.")
 if not Drawing then notify("Drawing API unavailable: FOV, boxes, bars and tracers need Drawing support. Chams and sound markers remain available.") end
