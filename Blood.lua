@@ -2,7 +2,7 @@ local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/
 local environment = getgenv and getgenv() or _G
 if type(environment.BloodUnload) == "function" then pcall(environment.BloodUnload) end
 
--- Blood 2.1 - integrated camera recoil control
+-- Blood 2.1.1 - integrated camera recoil control
 -- language: Luau, file: Blood.lua, target: Roblox executor (Fluent UI)
 -- Blood — Rosiege legit suite: aim v2, recoil, config, external ESP, sound ESP.
 -- Fluent is loaded above. Game-specific weapon/raycast systems may need adapters.
@@ -100,6 +100,25 @@ local DefaultConfig = {
     ThemeName = "Blood",
 }
 local Config = table.clone(DefaultConfig)
+local function setConfigValue(key, value)
+    local default = DefaultConfig[key]
+    if default == nil then return false end
+    if type(default) == "number" then
+        value = tonumber(value)
+        if not value or value ~= value or math.abs(value) == math.huge then return false end
+    elseif typeof(value) ~= typeof(default) then
+        return false
+    end
+    Config[key] = value
+    return true
+end
+local function configNumber(key, minimum, maximum)
+    local value = tonumber(Config[key])
+    if not value or value ~= value or math.abs(value) == math.huge then value = DefaultConfig[key] end
+    if minimum then value = math.clamp(value, minimum, maximum) end
+    Config[key] = value
+    return value
+end
 local ConfigName = "default"
 local syncOptions = function() end
 local running = true
@@ -110,7 +129,7 @@ local function connect(signal, callback)
     return c
 end
 local function notify(message)
-    Fluent:Notify({Title="Blood 2.1", Content=tostring(message), Duration=4})
+    Fluent:Notify({Title="Blood 2.1.1", Content=tostring(message), Duration=4})
 end
 local function keyName(key)
     if key == Enum.UserInputType.MouseButton1 then return "MB1" end
@@ -170,8 +189,8 @@ local function loadConfig(name)
             end)
         elseif type(v) == "table" and v.__color then
             Config[k] = Color3.new(v.r, v.g, v.b)
-        elseif typeof(v) == typeof(DefaultConfig[k]) and (type(v) ~= "number" or (v == v and math.abs(v) < 1e9)) then
-            Config[k] = v
+        else
+            setConfigValue(k, v)
         end
     end
     syncOptions()
@@ -313,19 +332,25 @@ local function captureRecoilRotation(camera)
     RecoilCamera.camera = camera
 end
 local function recoilCanRun(camera)
-    if not running or not Config.AimUseRCS or Config.AimRCSStrength <= 0 then return false end
-    if not camera or not RecoilCamera.focused or UserInputService:GetFocusedTextBox() then return false end
-    if GuiService.MenuIsOpen or camera.CameraType == Enum.CameraType.Scriptable then return false end
+    if not running then return false, "unloaded" end
+    if not Config.AimUseRCS then return false, "toggle is off" end
+    if configNumber("AimRCSStrength", 0, 1) <= 0 then return false, "strength is zero" end
+    if not camera then return false, "camera unavailable" end
+    if not RecoilCamera.focused then return false, "game window is unfocused" end
+    if UserInputService:GetFocusedTextBox() then return false, "typing in a text box" end
+    if GuiService.MenuIsOpen then return false, "Roblox menu is open" end
+    if camera.CameraType == Enum.CameraType.Scriptable then return false, "scripted camera" end
     local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then return false end
-    if Config.RecoilFirstPersonOnly then
-        return (camera.CFrame.Position - camera.Focus.Position).Magnitude < 1
+    if not hum or hum.Health <= 0 then return false, "character unavailable or dead" end
+    if Config.RecoilFirstPersonOnly and (camera.CFrame.Position - camera.Focus.Position).Magnitude >= 1 then
+        return false, "first-person view required"
     end
     return true
 end
 local function updateRecoilCamera(dt)
     local camera = Workspace.CurrentCamera
-    local active = recoilCanRun(camera)
+    local active, reason = recoilCanRun(camera)
+    RecoilCamera.inactiveReason = reason
     if not active then
         RecoilCamera.active = false
         RecoilCamera.camera = nil
@@ -336,10 +361,11 @@ local function updateRecoilCamera(dt)
     local _, _, roll = camera.CFrame:ToEulerAnglesYXZ()
     local desired = CFrame.new(camera.CFrame.Position) *
         CFrame.fromEulerAnglesYXZ(RecoilCamera.rotationX, RecoilCamera.rotationY, roll)
-    local strength = math.clamp(Config.AimRCSStrength, 0, 1)
+    local strength = configNumber("AimRCSStrength", 0, 1)
     local alpha = 1 - (1 - strength) ^ math.clamp(dt * 60, 0, 6)
     camera.CFrame = camera.CFrame:Lerp(desired, alpha)
     RecoilCamera.frames = RecoilCamera.frames + 1
+    RecoilCamera.lastError = nil
 end
 connect(UserInputService.InputChanged, function(input, processed)
     if processed or input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
@@ -347,7 +373,7 @@ connect(UserInputService.InputChanged, function(input, processed)
     if not recoilCanRun(camera) then return end
     if not RecoilCamera.active or RecoilCamera.camera ~= camera then captureRecoilRotation(camera) end
     RecoilCamera.active = true
-    local sensitivity = math.clamp(Config.RecoilSensitivity, 0.0001, 0.03)
+    local sensitivity = configNumber("RecoilSensitivity", 0.0001, 0.03)
     RecoilCamera.rotationY = RecoilCamera.rotationY - input.Delta.X * sensitivity
     RecoilCamera.rotationX = math.clamp(RecoilCamera.rotationX - input.Delta.Y * sensitivity, math.rad(-89), math.rad(89))
 end)
@@ -442,9 +468,9 @@ end
 -- ============================================================
 local function recoilReport()
     return string.format("Camera recoil control: %s\nLate render binding: %s\nCamera updates applied: %d\nStrength: %.0f%%\nMouse sensitivity: %.4f\nFirst-person restriction: %s\nLast error: %s\nThis method controls camera rotation; it does not change spread or weapon animation.",
-        RecoilCamera.active and "active" or "inactive (check toggle, camera mode, focus, menu and character)",
-        tostring(RecoilCamera.bound), RecoilCamera.frames, Config.AimRCSStrength*100,
-        Config.RecoilSensitivity, tostring(Config.RecoilFirstPersonOnly), RecoilCamera.lastError or "none")
+        RecoilCamera.active and "active" or "inactive: " .. (RecoilCamera.inactiveReason or "waiting for a camera update"),
+        tostring(RecoilCamera.bound), RecoilCamera.frames, configNumber("AimRCSStrength", 0, 1)*100,
+        configNumber("RecoilSensitivity", 0.0001, 0.03), tostring(Config.RecoilFirstPersonOnly), RecoilCamera.lastError or "none")
 end
 
 -- ============================================================
@@ -845,7 +871,7 @@ applyBloodTheme()
 
 local Window = Fluent:CreateWindow({
     Title = "Blood",
-    SubTitle = "2.1 | camera recoil control",
+    SubTitle = "2.1.1 | camera recoil control",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     Acrylic = false,                -- blur is a detection vector; off by default
@@ -872,31 +898,31 @@ local Tabs = {
 
 -- AIM TAB
 Tabs.Aim:AddSection("Target")
-Tabs.Aim:AddToggle("AimEnabled", { Title="Enable Aimbot", Default=Config.AimEnabled, Callback=function(v) Config.AimEnabled=v end })
-Tabs.Aim:AddKeybind("AimKey", { Title="Aim Key", Default=keyName(Config.AimKey), Mode="Hold", ChangedCallback=function(v) Config.AimKey=v; Aim.toggled=false end })
-Tabs.Aim:AddDropdown("AimMethod", { Title="Method", Values={"Hybrid","Mouse","Camera"}, Default=table.find({"Hybrid","Mouse","Camera"}, Config.AimMethod) or 1, Callback=function(v) Config.AimMethod=v end })
-Tabs.Aim:AddSlider("AimFOV", { Title="FOV", Default=Config.AimFOV, Min=10, Max=300, Rounding=0, Callback=function(v) Config.AimFOV=v end })
-Tabs.Aim:AddDropdown("AimFOVShape", { Title="FOV Shape", Values={"Circle","Square"}, Default=table.find({"Circle","Square"}, Config.AimFOVShape) or 1, Callback=function(v) Config.AimFOVShape=v end })
-Tabs.Aim:AddDropdown("AimBone", { Title="Bone", Values={"Head","UpperTorso","Torso","HumanoidRootPart","Nearest"}, Default=table.find({"Head","UpperTorso","Torso","HumanoidRootPart","Nearest"}, Config.AimBone) or 1, Callback=function(v) Config.AimBone=v end })
-Tabs.Aim:AddToggle("AimSticky", { Title="Sticky Target", Default=Config.AimSticky, Callback=function(v) Config.AimSticky=v end })
-Tabs.Aim:AddSlider("AimSwitchHysteresis", { Title="Switch Hysteresis", Default=Config.AimSwitchHysteresis, Min=0.3, Max=1.0, Rounding=2, Callback=function(v) Config.AimSwitchHysteresis=v end })
-Tabs.Aim:AddSlider("AimMaxDistance", { Title="Max Distance", Default=Config.AimMaxDistance, Min=50, Max=1000, Rounding=0, Callback=function(v) Config.AimMaxDistance=v end })
-Tabs.Aim:AddToggle("AimWallCheck", { Title="Wall Check", Default=Config.AimWallCheck, Callback=function(v) Config.AimWallCheck=v end })
-Tabs.Aim:AddToggle("AimTeamCheck", { Title="Team Check", Default=Config.AimTeamCheck, Callback=function(v) Config.AimTeamCheck=v end })
-Tabs.Aim:AddToggle("AimIgnoreFriends", { Title="Ignore Friends", Default=Config.AimIgnoreFriends, Callback=function(v) Config.AimIgnoreFriends=v end })
+Tabs.Aim:AddToggle("AimEnabled", { Title="Enable Aimbot", Default=Config.AimEnabled, Callback=function(v) setConfigValue("AimEnabled", v) end })
+Tabs.Aim:AddKeybind("AimKey", { Title="Aim Key", Default=keyName(Config.AimKey), Mode="Hold", ChangedCallback=function(v) setConfigValue("AimKey", v); Aim.toggled=false end })
+Tabs.Aim:AddDropdown("AimMethod", { Title="Method", Values={"Hybrid","Mouse","Camera"}, Default=table.find({"Hybrid","Mouse","Camera"}, Config.AimMethod) or 1, Callback=function(v) setConfigValue("AimMethod", v) end })
+Tabs.Aim:AddSlider("AimFOV", { Title="FOV", Default=Config.AimFOV, Min=10, Max=300, Rounding=0, Callback=function(v) setConfigValue("AimFOV", v) end })
+Tabs.Aim:AddDropdown("AimFOVShape", { Title="FOV Shape", Values={"Circle","Square"}, Default=table.find({"Circle","Square"}, Config.AimFOVShape) or 1, Callback=function(v) setConfigValue("AimFOVShape", v) end })
+Tabs.Aim:AddDropdown("AimBone", { Title="Bone", Values={"Head","UpperTorso","Torso","HumanoidRootPart","Nearest"}, Default=table.find({"Head","UpperTorso","Torso","HumanoidRootPart","Nearest"}, Config.AimBone) or 1, Callback=function(v) setConfigValue("AimBone", v) end })
+Tabs.Aim:AddToggle("AimSticky", { Title="Sticky Target", Default=Config.AimSticky, Callback=function(v) setConfigValue("AimSticky", v) end })
+Tabs.Aim:AddSlider("AimSwitchHysteresis", { Title="Switch Hysteresis", Default=Config.AimSwitchHysteresis, Min=0.3, Max=1.0, Rounding=2, Callback=function(v) setConfigValue("AimSwitchHysteresis", v) end })
+Tabs.Aim:AddSlider("AimMaxDistance", { Title="Max Distance", Default=Config.AimMaxDistance, Min=50, Max=1000, Rounding=0, Callback=function(v) setConfigValue("AimMaxDistance", v) end })
+Tabs.Aim:AddToggle("AimWallCheck", { Title="Wall Check", Default=Config.AimWallCheck, Callback=function(v) setConfigValue("AimWallCheck", v) end })
+Tabs.Aim:AddToggle("AimTeamCheck", { Title="Team Check", Default=Config.AimTeamCheck, Callback=function(v) setConfigValue("AimTeamCheck", v) end })
+Tabs.Aim:AddToggle("AimIgnoreFriends", { Title="Ignore Friends", Default=Config.AimIgnoreFriends, Callback=function(v) setConfigValue("AimIgnoreFriends", v) end })
 
 Tabs.Aim:AddSection("Humanizer")
-Tabs.Aim:AddDropdown("AimKeyMode", { Title="Key Mode", Values={"Hold","Toggle"}, Default=table.find({"Hold","Toggle"}, Config.AimKeyMode) or 1, Callback=function(v) Config.AimKeyMode=v end })
-Tabs.Aim:AddSlider("AimReactionMin", { Title="Reaction Min (ms)", Default=Config.AimReactionMin, Min=0, Max=400, Rounding=0, Callback=function(v) Config.AimReactionMin=v end })
-Tabs.Aim:AddSlider("AimReactionMax", { Title="Reaction Max (ms)", Default=Config.AimReactionMax, Min=0, Max=500, Rounding=0, Callback=function(v) Config.AimReactionMax=v end })
-Tabs.Aim:AddSlider("AimSmooth", { Title="Smoothing", Default=Config.AimSmooth, Min=0.05, Max=0.99, Rounding=2, Callback=function(v) Config.AimSmooth=v end })
-Tabs.Aim:AddSlider("AimMaxAngle", { Title="Turn limit (degrees at 60 FPS)", Default=Config.AimMaxAngle, Min=0.3, Max=8, Rounding=1, Callback=function(v) Config.AimMaxAngle=v end })
-Tabs.Aim:AddSlider("AimJitter", { Title="Jitter", Default=Config.AimJitter, Min=0, Max=3, Rounding=2, Callback=function(v) Config.AimJitter=v end })
-Tabs.Aim:AddSlider("AimOvershoot", { Title="Overshoot", Default=Config.AimOvershoot, Min=0, Max=1, Rounding=2, Callback=function(v) Config.AimOvershoot=v end })
-Tabs.Aim:AddSlider("AimBoneVariance", { Title="Bone Variance", Default=Config.AimBoneVariance, Min=0, Max=1, Rounding=2, Callback=function(v) Config.AimBoneVariance=v end })
-Tabs.Aim:AddSlider("AimHitChance", { Title="Hit Chance %", Default=Config.AimHitChance, Min=1, Max=100, Rounding=0, Callback=function(v) Config.AimHitChance=v end })
-Tabs.Aim:AddToggle("AimPrediction", { Title="Prediction", Default=Config.AimPrediction, Callback=function(v) Config.AimPrediction=v end })
-Tabs.Aim:AddSlider("AimBulletSpeed", { Title="Bullet Speed (0 = hitscan)", Default=Config.AimBulletSpeed, Min=0, Max=5000, Rounding=0, Callback=function(v) Config.AimBulletSpeed=v end })
+Tabs.Aim:AddDropdown("AimKeyMode", { Title="Key Mode", Values={"Hold","Toggle"}, Default=table.find({"Hold","Toggle"}, Config.AimKeyMode) or 1, Callback=function(v) setConfigValue("AimKeyMode", v) end })
+Tabs.Aim:AddSlider("AimReactionMin", { Title="Reaction Min (ms)", Default=Config.AimReactionMin, Min=0, Max=400, Rounding=0, Callback=function(v) setConfigValue("AimReactionMin", v) end })
+Tabs.Aim:AddSlider("AimReactionMax", { Title="Reaction Max (ms)", Default=Config.AimReactionMax, Min=0, Max=500, Rounding=0, Callback=function(v) setConfigValue("AimReactionMax", v) end })
+Tabs.Aim:AddSlider("AimSmooth", { Title="Smoothing", Default=Config.AimSmooth, Min=0.05, Max=0.99, Rounding=2, Callback=function(v) setConfigValue("AimSmooth", v) end })
+Tabs.Aim:AddSlider("AimMaxAngle", { Title="Turn limit (degrees at 60 FPS)", Default=Config.AimMaxAngle, Min=0.3, Max=8, Rounding=1, Callback=function(v) setConfigValue("AimMaxAngle", v) end })
+Tabs.Aim:AddSlider("AimJitter", { Title="Jitter", Default=Config.AimJitter, Min=0, Max=3, Rounding=2, Callback=function(v) setConfigValue("AimJitter", v) end })
+Tabs.Aim:AddSlider("AimOvershoot", { Title="Overshoot", Default=Config.AimOvershoot, Min=0, Max=1, Rounding=2, Callback=function(v) setConfigValue("AimOvershoot", v) end })
+Tabs.Aim:AddSlider("AimBoneVariance", { Title="Bone Variance", Default=Config.AimBoneVariance, Min=0, Max=1, Rounding=2, Callback=function(v) setConfigValue("AimBoneVariance", v) end })
+Tabs.Aim:AddSlider("AimHitChance", { Title="Hit Chance %", Default=Config.AimHitChance, Min=1, Max=100, Rounding=0, Callback=function(v) setConfigValue("AimHitChance", v) end })
+Tabs.Aim:AddToggle("AimPrediction", { Title="Prediction", Default=Config.AimPrediction, Callback=function(v) setConfigValue("AimPrediction", v) end })
+Tabs.Aim:AddSlider("AimBulletSpeed", { Title="Bullet Speed (0 = hitscan)", Default=Config.AimBulletSpeed, Min=0, Max=5000, Rounding=0, Callback=function(v) setConfigValue("AimBulletSpeed", v) end })
 
 Tabs.Aim:AddSection("RCS / Silent")
 Tabs.Aim:AddButton({Title="Camera recoil status", Description="Copies the camera-control status report when clipboard access is available.", Callback=function()
@@ -906,28 +932,28 @@ Tabs.Aim:AddButton({Title="Camera recoil status", Description="Copies the camera
     if setclipboard then pcall(setclipboard, report) end
     Fluent:Notify({Title="Camera recoil status", Content=report, Duration=20})
 end})
-Tabs.Aim:AddToggle("AimUseRCS", { Title="Enable camera recoil control", Default=Config.AimUseRCS, Callback=function(v) Config.AimUseRCS=v; RecoilCamera.active=false; RecoilCamera.camera=nil end })
-Tabs.Aim:AddSlider("AimRCSStrength", { Title="Recoil control strength (1 = full)", Default=Config.AimRCSStrength, Min=0, Max=1, Rounding=2, Callback=function(v) Config.AimRCSStrength=v end })
-Tabs.Aim:AddToggle("SilentEnabled", { Title="Silent Aim", Default=Config.SilentEnabled, Callback=function(v) Config.SilentEnabled=v end })
-Tabs.Aim:AddSlider("SilentFOV", { Title="Silent FOV", Default=Config.SilentFOV, Min=10, Max=400, Rounding=0, Callback=function(v) Config.SilentFOV=v end })
-Tabs.Aim:AddSlider("SilentHitChance", { Title="Silent Hit %", Default=Config.SilentHitChance, Min=1, Max=100, Rounding=0, Callback=function(v) Config.SilentHitChance=v end })
+Tabs.Aim:AddToggle("AimUseRCS", { Title="Enable camera recoil control", Default=Config.AimUseRCS, Callback=function(v) setConfigValue("AimUseRCS", v); RecoilCamera.active=false; RecoilCamera.camera=nil end })
+Tabs.Aim:AddSlider("AimRCSStrength", { Title="Recoil control strength (1 = full)", Default=Config.AimRCSStrength, Min=0, Max=1, Rounding=2, Callback=function(v) setConfigValue("AimRCSStrength", v) end })
+Tabs.Aim:AddToggle("SilentEnabled", { Title="Silent Aim", Default=Config.SilentEnabled, Callback=function(v) setConfigValue("SilentEnabled", v) end })
+Tabs.Aim:AddSlider("SilentFOV", { Title="Silent FOV", Default=Config.SilentFOV, Min=10, Max=400, Rounding=0, Callback=function(v) setConfigValue("SilentFOV", v) end })
+Tabs.Aim:AddSlider("SilentHitChance", { Title="Silent Hit %", Default=Config.SilentHitChance, Min=1, Max=100, Rounding=0, Callback=function(v) setConfigValue("SilentHitChance", v) end })
 
 -- ESP TAB
 Tabs.ESP:AddSection("External ESP")
-Tabs.ESP:AddToggle("EspEnabled", { Title="Enable ESP", Default=Config.EspEnabled, Callback=function(v) Config.EspEnabled=v end })
-Tabs.ESP:AddDropdown("EspMode", { Title="Mode", Values={"Drawing","Chams","Both"}, Default=table.find({"Drawing","Chams","Both"}, Config.EspMode) or 1, Callback=function(v) Config.EspMode=v end })
-Tabs.ESP:AddToggle("EspBox", { Title="Box", Default=Config.EspBox, Callback=function(v) Config.EspBox=v end })
-Tabs.ESP:AddToggle("EspName", { Title="Name", Default=Config.EspName, Callback=function(v) Config.EspName=v end })
-Tabs.ESP:AddToggle("EspHealth", { Title="Health", Default=Config.EspHealth, Callback=function(v) Config.EspHealth=v end })
-Tabs.ESP:AddToggle("EspDistance", { Title="Distance", Default=Config.EspDistance, Callback=function(v) Config.EspDistance=v end })
-Tabs.ESP:AddColorpicker("EspChamsColor", { Title="ESP Color", Default=Config.EspChamsColor, Callback=function(v) Config.EspChamsColor=v end })
-Tabs.ESP:AddSlider("EspChamsTransparency", { Title="Chams Transparency", Default=Config.EspChamsTransparency, Min=0, Max=1, Rounding=2, Callback=function(v) Config.EspChamsTransparency=v end })
-Tabs.ESP:AddToggle("EspTeamCheck", { Title="Team Check", Default=Config.EspTeamCheck, Callback=function(v) Config.EspTeamCheck=v end })
+Tabs.ESP:AddToggle("EspEnabled", { Title="Enable ESP", Default=Config.EspEnabled, Callback=function(v) setConfigValue("EspEnabled", v) end })
+Tabs.ESP:AddDropdown("EspMode", { Title="Mode", Values={"Drawing","Chams","Both"}, Default=table.find({"Drawing","Chams","Both"}, Config.EspMode) or 1, Callback=function(v) setConfigValue("EspMode", v) end })
+Tabs.ESP:AddToggle("EspBox", { Title="Box", Default=Config.EspBox, Callback=function(v) setConfigValue("EspBox", v) end })
+Tabs.ESP:AddToggle("EspName", { Title="Name", Default=Config.EspName, Callback=function(v) setConfigValue("EspName", v) end })
+Tabs.ESP:AddToggle("EspHealth", { Title="Health", Default=Config.EspHealth, Callback=function(v) setConfigValue("EspHealth", v) end })
+Tabs.ESP:AddToggle("EspDistance", { Title="Distance", Default=Config.EspDistance, Callback=function(v) setConfigValue("EspDistance", v) end })
+Tabs.ESP:AddColorpicker("EspChamsColor", { Title="ESP Color", Default=Config.EspChamsColor, Callback=function(v) setConfigValue("EspChamsColor", v) end })
+Tabs.ESP:AddSlider("EspChamsTransparency", { Title="Chams Transparency", Default=Config.EspChamsTransparency, Min=0, Max=1, Rounding=2, Callback=function(v) setConfigValue("EspChamsTransparency", v) end })
+Tabs.ESP:AddToggle("EspTeamCheck", { Title="Team Check", Default=Config.EspTeamCheck, Callback=function(v) setConfigValue("EspTeamCheck", v) end })
 
 Tabs.ESP:AddSection("Sound ESP")
-Tabs.ESP:AddToggle("SoundEspEnabled", { Title="Enable Sound ESP", Default=Config.SoundEspEnabled, Callback=function(v) Config.SoundEspEnabled=v end })
-Tabs.ESP:AddSlider("SoundEspMaxDist", { Title="Max Distance", Default=Config.SoundEspMaxDist, Min=50, Max=1000, Rounding=0, Callback=function(v) Config.SoundEspMaxDist=v end })
-Tabs.ESP:AddSlider("SoundEspVolume", { Title="Volume", Default=Config.SoundEspVolume, Min=0.1, Max=5, Rounding=1, Callback=function(v) Config.SoundEspVolume=v end })
+Tabs.ESP:AddToggle("SoundEspEnabled", { Title="Enable Sound ESP", Default=Config.SoundEspEnabled, Callback=function(v) setConfigValue("SoundEspEnabled", v) end })
+Tabs.ESP:AddSlider("SoundEspMaxDist", { Title="Max Distance", Default=Config.SoundEspMaxDist, Min=50, Max=1000, Rounding=0, Callback=function(v) setConfigValue("SoundEspMaxDist", v) end })
+Tabs.ESP:AddSlider("SoundEspVolume", { Title="Volume", Default=Config.SoundEspVolume, Min=0.1, Max=5, Rounding=1, Callback=function(v) setConfigValue("SoundEspVolume", v) end })
 
 -- CONFIG TAB
 Tabs.Config:AddSection("Configs")
@@ -961,16 +987,16 @@ Tabs.Theme:AddButton({ Title="Reset to Blood", Callback=applyBloodTheme })
 
 -- Expanded feature controls. Every control maps directly to a runtime setting.
 local function toggle(tab, id, title)
-    return tab:AddToggle(id, {Title=title, Default=Config[id], Callback=function(v) Config[id]=v end})
+    return tab:AddToggle(id, {Title=title, Default=Config[id], Callback=function(v) setConfigValue(id, v) end})
 end
 local function slider(tab, id, title, lo, hi, decimals)
-    return tab:AddSlider(id, {Title=title, Default=Config[id], Min=lo, Max=hi, Rounding=decimals or 0, Callback=function(v) Config[id]=v end})
+    return tab:AddSlider(id, {Title=title, Default=Config[id], Min=lo, Max=hi, Rounding=decimals or 0, Callback=function(v) setConfigValue(id, v) end})
 end
 local function dropdown(tab, id, title, values)
-    return tab:AddDropdown(id, {Title=title, Values=values, Default=table.find(values,Config[id]) or 1, Callback=function(v) Config[id]=v end})
+    return tab:AddDropdown(id, {Title=title, Values=values, Default=table.find(values,Config[id]) or 1, Callback=function(v) setConfigValue(id, v) end})
 end
 local function colorpicker(tab, id, title)
-    return tab:AddColorpicker(id, {Title=title, Default=Config[id], Callback=function(v) Config[id]=v end})
+    return tab:AddColorpicker(id, {Title=title, Default=Config[id], Callback=function(v) setConfigValue(id, v) end})
 end
 Tabs.Aim:AddSection("Target selection and indicators")
 dropdown(Tabs.Aim,"AimPriority","Target priority",{"Crosshair","Distance","Lowest health"})
@@ -986,7 +1012,7 @@ Tabs.Aim:AddParagraph({Title="How this works", Content="Enable in first person. 
 slider(Tabs.Aim,"RecoilSensitivity","Recoil-control mouse sensitivity",0.0001,0.03,4)
 toggle(Tabs.Aim,"RecoilFirstPersonOnly","Only control recoil in first person")
 Tabs.Aim:AddSection("Silent aim controls")
-Tabs.Aim:AddKeybind("SilentKey", {Title="Silent aim key", Default=keyName(Config.SilentKey), Mode="Hold", ChangedCallback=function(v) Config.SilentKey=v; Silent.toggled=false end})
+Tabs.Aim:AddKeybind("SilentKey", {Title="Silent aim key", Default=keyName(Config.SilentKey), Mode="Hold", ChangedCallback=function(v) setConfigValue("SilentKey", v); Silent.toggled=false end})
 dropdown(Tabs.Aim,"SilentKeyMode","Activation",{"Always","Hold","Toggle"})
 dropdown(Tabs.Aim,"SilentBone","Silent aim bone",{"Head","UpperTorso","Torso","HumanoidRootPart"})
 slider(Tabs.Aim,"SilentMaxDistance","Silent max distance (studs)",50,2000)
@@ -1062,6 +1088,6 @@ for _, preset in ipairs(presets) do
     end})
 end
 Window:SelectTab(1)
-notify("Blood 2.1 loaded. Camera recoil control is available in Aim. Enable it in first person and set strength to 1 for full control.")
+notify("Blood 2.1.1 loaded. Camera recoil control is available in Aim. Enable it in first person and set strength to 1 for full control.")
 if not Drawing then notify("Drawing API unavailable: FOV, boxes, bars and tracers need Drawing support. Chams and sound markers remain available.") end
 if not silentReady or not Silent.installed then notify("Silent aim hook unavailable in this environment."); warn(silentError or "Missing hook APIs") end

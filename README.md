@@ -1,4 +1,6 @@
-# Blood 2.1
+# Blood 2.1.1
+
+Numeric settings from sliders and saved configs are normalized before use. This fixes the string-versus-number comparison that prevented camera recoil control from starting. The status report now gives a specific pause reason and clears an old error after a successful camera update.
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/FrostHubAdmin/Blood/main/Blood.lua"))()
@@ -30,4 +32,4 @@ Distance values use Roblox studs. Drawing overlays require a compatible Drawing 
 
 ## Validation
 
-Compiled with the official Luau 0.750 compiler. Ten isolated behavior checks covered target priorities, FOV shapes, maximum distance, nearest-part selection and bounded prediction. Sixteen additional checks covered full-strength camera correction, preservation of position and roll, mouse input, pitch limits, disabling/re-enabling, focus, menus, typing, third-person views, camera replacement, zero strength, death and scripted cameras. These checks use mocked Roblox objects. Live gameplay and executor compatibility have not been tested.
+Compiled with the official Luau 0.750 compiler. Ten isolated behavior checks covered target priorities, FOV shapes, maximum distance, nearest-part selection and bounded prediction. Twenty-one additional checks covered full-strength camera correction, preservation of position and roll, mouse input, pitch limits, disabling/re-enabling, focus, menus, typing, third-person views, camera replacement, zero strength, death, scripted cameras, numeric strings and invalid numeric input. These checks use mocked Roblox objects. Live gameplay and executor compatibility have not been tested.
