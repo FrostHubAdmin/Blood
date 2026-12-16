@@ -1,13 +1,13 @@
-# Blood 2.2.1
+# Blood 2.2.2
 
 Acquisition fixes: failed friendship lookups no longer permanently classify every player as a friend. The lookup uses IsFriendsWithAsync with a legacy fallback and retries failures. Until friendship is confirmed, the player remains eligible. Neutral players are not rejected merely because Team still has the same value. Saved activation keys are validated when loaded.
 
-If aim does not acquire: enable Aim, set Activation to Always temporarily, and click Copy target acquisition report. The report scans without needing the activation key and counts missing characters, missing aim parts, dead players, forcefields, friends, same-team rejections, distance, off-screen targets, radius and geometry blocks. In FFA, turn Exclude teammates off if all opponents are reported as same team. Visibility filters remain enabled unless you change them.
+If aim does not acquire: enable Aim, set Activation to Always temporarily, then open Config and click Copy target acquisition report. The report scans without needing the activation key and counts missing characters, missing aim parts, dead players, forcefields, friends, same-team rejections, distance, off-screen targets, radius and geometry blocks. In FFA, turn Exclude teammates off if all opponents are reported as same team. Visibility filters remain enabled unless you change them.
 
 Rebuilt camera aim with a focused Aim tab. Camera recoil control now has its own Recoil tab; its working algorithm and saved settings are preserved. ESP and sound ESP remain available.
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/FrostHubAdmin/Blood/main/Blood.lua?v=2.2.1"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/FrostHubAdmin/Blood/main/Blood.lua?v=2.2.2"))()
 ```
 
 ## Aim
@@ -22,7 +22,7 @@ Enable aim and hold right mouse by default. Existing saved activation keys are r
 - Camera corrections update the recoil baseline so the two controls cooperate.
 - Hold/Toggle activation, keyboard and mouse binding, and pause handling for menus, typing, lost focus, death and scripted cameras.
 
-The main Aim tab contains 14 controls and a live status. Less common options are in Aim settings: turn speed, acquisition delay, protection filtering, indicator color and optional manual velocity lead. Prediction is disabled by default. Fixed lead does not model bullet drop or automatically detect projectile speed.
+The compact Aim tab has eight controls and a live status: enable, activation key, activation mode, radius, smoothing, aim point, teammate filtering and aim circle. The separate Aim settings tab has been removed. Target acquisition diagnostics and aim reset are available in Config. Runtime behavior and saved settings are retained, including values for controls hidden by this layout change.
 
 Removed random jitter, artificial overshoot, randomized miss offsets, noisy body-part offsets, three competing aim methods, redundant FOV geometry and prioritization controls, and the experimental generic Silent Aim hook. The script no longer intercepts game raycasts.
 

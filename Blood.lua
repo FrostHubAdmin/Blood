@@ -2,7 +2,7 @@ local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/
 local environment = getgenv and getgenv() or _G
 if type(environment.BloodUnload) == "function" then pcall(environment.BloodUnload) end
 
--- Blood 2.2.1 - rebuilt camera aim and focused controls
+-- Blood 2.2.2 - rebuilt camera aim and focused controls
 -- language: Luau, file: Blood.lua, target: Roblox executor (Fluent UI)
 -- Camera aim, recoil, config, external ESP and sound ESP.
 
@@ -119,7 +119,7 @@ local function connect(signal, callback)
     return c
 end
 local function notify(message)
-    Fluent:Notify({Title="Blood 2.2.1", Content=tostring(message), Duration=4})
+    Fluent:Notify({Title="Blood 2.2.2", Content=tostring(message), Duration=4})
 end
 local function keyName(key)
     if key == Enum.UserInputType.MouseButton1 then return "MouseLeft" end
@@ -795,7 +795,7 @@ applyBloodTheme()
 
 local Window = Fluent:CreateWindow({
     Title = "Blood",
-    SubTitle = "2.2.1 | rebuilt aim",
+    SubTitle = "2.2.2 | compact aim",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     Acrylic = false,                -- blur is a detection vector; off by default
@@ -816,7 +816,6 @@ end)
 local Tabs = {
     Aim = Window:AddTab({ Title = "Aim", Icon = "crosshair" }),
     Recoil = Window:AddTab({ Title = "Recoil", Icon = "activity" }),
-    Advanced = Window:AddTab({ Title = "Aim settings", Icon = "sliders" }),
     ESP = Window:AddTab({ Title = "ESP", Icon = "eye" }),
     Config = Window:AddTab({ Title = "Config", Icon = "settings" }),
     Theme = Window:AddTab({ Title = "Theme", Icon = "palette" }),
@@ -847,42 +846,12 @@ Tabs.Aim:AddDropdown("AimKeyMode", {Title="Activation", Values={"Hold","Toggle",
     setConfigValue("AimKeyMode",v); Aim.toggled=false; resetAim("Ready")
 end})
 local aimStatus = Tabs.Aim:AddParagraph({Title="Status", Content="Off"})
-Tabs.Aim:AddButton({Title="Copy target acquisition report",Callback=function()
-    local ok,report=pcall(acquisitionReport)
-    if not ok then report="Aim diagnostic error: " .. tostring(report) end
-    warn("[Blood aim check] " .. report)
-    if setclipboard then pcall(setclipboard,report) end
-    Fluent:Notify({Title="Target acquisition",Content=report,Duration=20})
-end})
 Tabs.Aim:AddSection("Tracking")
 slider(Tabs.Aim,"AimFOV","Aim radius (pixels)",10,400)
 slider(Tabs.Aim,"AimResponse","Smoothing (ms; lower is faster)",10,300)
 dropdown(Tabs.Aim,"AimBone","Aim point",{"Head","UpperTorso","Torso","HumanoidRootPart","Nearest"})
-toggle(Tabs.Aim,"AimSticky","Keep current target while valid")
-Tabs.Aim:AddSection("Target filters")
-slider(Tabs.Aim,"AimMaxDistance","Maximum distance (studs)",50,2000)
-toggle(Tabs.Aim,"AimWallCheck","Visible targets only")
 toggle(Tabs.Aim,"AimTeamCheck","Exclude teammates")
-toggle(Tabs.Aim,"AimIgnoreFriends","Exclude friends")
-Tabs.Aim:AddSection("Indicators")
-toggle(Tabs.Aim,"AimShowFOV","Show aim radius")
-toggle(Tabs.Aim,"AimShowTarget","Show target line")
-
-Tabs.Advanced:AddSection("Tracking limits")
-slider(Tabs.Advanced,"AimTurnSpeed","Maximum turn speed (degrees/second)",30,720)
-slider(Tabs.Advanced,"AimDelay","Target acquisition delay (ms)",0,300)
-toggle(Tabs.Advanced,"AimSkipForcefield","Exclude protected characters")
-colorpicker(Tabs.Advanced,"AimFOVColor","Aim radius color")
-Tabs.Advanced:AddSection("Manual movement lead")
-Tabs.Advanced:AddParagraph({Title="Prediction",Content="Off by default. Optional fixed velocity lead for moving targets; tune for your weapon. This does not calculate bullet drop or guarantee hits."})
-toggle(Tabs.Advanced,"AimPrediction","Lead moving targets")
-slider(Tabs.Advanced,"AimLeadTime","Lead time (seconds)",0,0.25,3)
-Tabs.Advanced:AddButton({Title="Reset aim settings",Callback=function()
-    for key,value in pairs(DefaultConfig) do
-        if key:match("^Aim") and key~="AimUseRCS" and key~="AimRCSStrength" then Config[key]=value end
-    end
-    syncOptions(); notify("Aim defaults restored.")
-end})
+toggle(Tabs.Aim,"AimShowFOV","Show aim circle")
 
 Tabs.Recoil:AddSection("Camera recoil control")
 Tabs.Recoil:AddToggle("AimUseRCS", {Title="Enable recoil control",Default=Config.AimUseRCS,Callback=function(v)
@@ -922,6 +891,21 @@ Tabs.ESP:AddSection("Sound ESP")
 Tabs.ESP:AddToggle("SoundEspEnabled", { Title="Enable Sound ESP", Default=Config.SoundEspEnabled, Callback=function(v) setConfigValue("SoundEspEnabled", v) end })
 Tabs.ESP:AddSlider("SoundEspMaxDist", { Title="Max Distance", Default=Config.SoundEspMaxDist, Min=50, Max=1000, Rounding=0, Callback=function(v) setConfigValue("SoundEspMaxDist", v) end })
 Tabs.ESP:AddSlider("SoundEspVolume", { Title="Volume", Default=Config.SoundEspVolume, Min=0.1, Max=5, Rounding=1, Callback=function(v) setConfigValue("SoundEspVolume", v) end })
+
+Tabs.Config:AddButton({Title="Copy target acquisition report",Callback=function()
+    local ok,report=pcall(acquisitionReport)
+    if not ok then report="Aim diagnostic error: " .. tostring(report) end
+    warn("[Blood aim check] " .. report)
+    if setclipboard then pcall(setclipboard,report) end
+    Fluent:Notify({Title="Target acquisition",Content=report,Duration=20})
+end})
+
+Tabs.Config:AddButton({Title="Reset aim settings",Callback=function()
+    for key,value in pairs(DefaultConfig) do
+        if key:match("^Aim") and key~="AimUseRCS" and key~="AimRCSStrength" then Config[key]=value end
+    end
+    syncOptions(); notify("Aim defaults restored.")
+end})
 
 -- CONFIG TAB
 Tabs.Config:AddSection("Configs")
@@ -1007,5 +991,5 @@ end
 environment.BloodUnload = unload
 Tabs.Config:AddButton({Title="Unload Blood", Callback=unload})
 Window:SelectTab(1)
-notify("Blood 2.2.1 loaded. Aim has been rebuilt. Recoil control is now in its own tab.")
+notify("Blood 2.2.2 loaded. Aim controls simplified. Diagnostics and aim reset are in Config.")
 if not Drawing then notify("Drawing API unavailable: FOV, boxes, bars and tracers need Drawing support. Chams and sound markers remain available.") end
