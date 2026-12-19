@@ -1,21 +1,20 @@
-# Blood 2.3
+# Blood 2.4
 
-Aim rebuilt around the supplied RoSiege reference. It reads fighter models from `Combat.BodyIndex.folder()`, resolves their owners with `BodyIndex.ownerOf(model)`, and locates renamed heads with `Combat.Rules.Head(model)`. Previous releases used `Player.Character` and a literal `Head`, which could select a stale character or miss the live fighter entirely.
+Aim replaced with a new six-control system: enable, hold key, circle radius, Snap/Smooth, Head/Torso and circle visibility. Enable Aim and hold right mouse by default. Snap directly faces the selected part. Smooth uses frame-time-based interpolation. Valid saved key, radius and aim-point choices are retained. Old activation modes, smoothing values and hidden settings are retired.
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/FrostHubAdmin/Blood/main/Blood.lua?v=2.3"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/FrostHubAdmin/Blood/main/Blood.lua?v=2.4"))()
 ```
 
-The Aim tab has eight controls: enable, activation key, activation mode, radius, smoothing, target part, visibility check and aim circle. Hold right mouse in first person by default. Smoothing 1 applies the full correction; higher values soften the pull. The fresh default is 3. A small dot marks the resolved target part while tracking.
+Character discovery begins with rendered Workspace Humanoids and tracks additions and removals. Player characters and the RoSiege registry add to that cache. Registry lookup errors do not disable Workspace discovery. Ownership is resolved before eligibility checks through available registry data, Player.Character, explicit user-ID attributes and matching player names. Local characters, the camera subject, camera descendants, dead characters, teammates, obstructed targets and off-screen parts are excluded.
 
-Team filtering follows RoSiege's `OVSide` and `OV_T1`/`OV_T2` lists. Empty team lists permit FFA opponents. Live registry models without a Player owner can also be selected as practice bots. The current valid target stays locked until it dies, leaves the circle, disappears or becomes obstructed. Selection then searches for the nearest eligible head or torso to the crosshair. Visibility rays exclude the camera and actual local body.
+Head resolution supports standard Head parts, the optional RoSiege Rules.Head function, explicit HN part-name attributes and a Neck Motor6D's Part1. A missing head is never replaced with an arbitrary root offset. Torso is a separate selection. RoSiege team lists are used when available, with normal team checks for standard characters outside Combat games. Anonymous live NPC models remain eligible.
 
-With recoil inactive and mousemoverel available, aiming uses the reference's viewport-error mouse movement. Fractional motion is retained instead of discarding small corrections, and smoothing is adjusted for frame time. The mouse must be locked to the center. With camera recoil control active, aim uses the resolved part position through the shared camera baseline. A missing mouse API also uses camera fallback. Status displays the active method.
+Status shows Off, the hold key, a character count while searching, or the locked character. The old output-copy workflow and separate aim-reset controls have been removed. Camera corrections coordinate with the existing recoil baseline. The recoil controller itself is preserved. ESP and sound ESP continue to use their existing controls.
 
-The working recoil-controller implementation is preserved byte for byte. Its toggle, sensitivity, strength, guards and cleanup remain available in Recoil. ESP and sound ESP retain their controls.
+Source review informed this implementation: Exunys's Aimbot V3 for camera locking and target lifecycle, yepimzenon's AimAssist for Workspace Humanoid targeting, and the user's supplied RoSiege reference for body/head and team metadata. The implementation does not import those scripts at runtime.
 
-Old prediction, randomized delays, turn-speed limits, distance limits and friendship filters have been removed from the aim runtime. Existing configs retain valid activation keys, circle settings, visibility and target-part choices. The new smoothing setting starts at its default if absent. Old upper-torso/root choices migrate to Torso; other unsupported part choices migrate to Head. Retired settings are ignored.
+- https://github.com/Exunys/Aimbot-V3
+- https://github.com/yepimzenon/robloxthings/blob/main/AimAssist.lua
 
-Config contains Copy target acquisition report and Reset aim settings. The report includes the model source, adapter error, eligible/rejected body counts, resolved part and latest control method. If Combat exists but its APIs are unavailable, status reports that condition. Standard Player.Character fallback is used only when Combat is absent.
-
-Validation used the official Luau 0.750 compiler, 38 new aim behavior checks, 21 recoil/settings checks and 9 activation-key checks. Fixtures cover stale Player.Character decoys, renamed heads, OV teams and FFA, practice bots, visibility, mouse corrections, recoil coordination, body-folder replacement, focus/menu/activation states and missing-module errors. A source comparison also confirms the recoil controller is byte-for-byte identical. These are local mocked checks. The new aim implementation still needs live gameplay testing.
+Validation passed the official Luau 0.750 compiler, 34 replacement aim behavior checks, 21 recoil/settings checks and 9 keybind checks. The recoil controller also passes a byte-for-byte source comparison against 2.3. Tests use local mock Roblox objects. Current-game compatibility and aim feel remain unverified until tested in Roblox.

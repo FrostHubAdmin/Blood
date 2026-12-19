@@ -2,7 +2,7 @@ local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/
 local environment = getgenv and getgenv() or _G
 if type(environment.BloodUnload) == "function" then pcall(environment.BloodUnload) end
 
--- Blood 2.3 - RoSiege body adapter and rebuilt input aim
+-- Blood 2.4 - fresh character discovery and compact camera aim
 -- language: Luau, file: Blood.lua, target: Roblox executor (Fluent UI)
 -- Camera aim, recoil, config, external ESP and sound ESP.
 
@@ -66,9 +66,9 @@ end
 -- CONFIG
 -- ============================================================
 local DefaultConfig = {
-    AimEnabled = false, AimKey = Enum.UserInputType.MouseButton2, AimKeyMode = "Hold",
-    AimFOV = 90, AimBone = "Head", AimSmoothing = 3,
-    AimWallCheck = true, AimShowFOV = true, AimFOVColor = Color3.fromRGB(190, 35, 50),
+    AimEnabled = false, AimKey = Enum.UserInputType.MouseButton2,
+    AimFOV = 120, AimBone = "Head", AimStyle = "Snap",
+    AimShowFOV = true, AimFOVColor = Color3.fromRGB(190, 35, 50),
     AimUseRCS = false, AimRCSStrength = 1,
     RecoilSensitivity = 0.008, RecoilFirstPersonOnly = true,
     EspEnabled = false, EspMode = "Drawing", -- "Drawing" | "Chams" | "Both"
@@ -115,7 +115,7 @@ local function connect(signal, callback)
     return c
 end
 local function notify(message)
-    Fluent:Notify({Title="Blood 2.3", Content=tostring(message), Duration=4})
+    Fluent:Notify({Title="Blood 2.4", Content=tostring(message), Duration=4})
 end
 local function keyName(key)
     if key == Enum.UserInputType.MouseButton1 then return "MouseLeft" end
@@ -202,9 +202,7 @@ local function loadConfig(name)
     elseif Config.AimBone ~= "Head" and Config.AimBone ~= "Torso" then
         Config.AimBone = "Head"
     end
-    if Config.AimKeyMode ~= "Hold" and Config.AimKeyMode ~= "Toggle" and Config.AimKeyMode ~= "Always" then
-        Config.AimKeyMode = "Hold"
-    end
+    if Config.AimStyle ~= "Snap" and Config.AimStyle ~= "Smooth" then Config.AimStyle = "Snap" end
     syncOptions()
     return true
 end
@@ -230,55 +228,106 @@ pcall(function()
 end)
 
 -- ============================================================
--- ROSIEGE AIM
+-- AIM
 -- ============================================================
 -- Aim reads the same body registry and renamed-head resolver as the supplied reference.
-local Aim = {
-    target = nil, model = nil, part = nil, toggled = false, status = "Off",
-    remainder = Vector2.zero, lastMethod = "none",
-}
+-- Target discovery and camera-lock concepts reviewed in Exunys/Aimbot-V3 and
+-- yepimzenon/robloxthings/AimAssist.lua. RoSiege metadata follows the user reference.
+local Aim = {target = nil, model = nil, part = nil, status = "Off", characters = {}}
+local AimMetadata = {bodyIndex = nil, rules = nil}
 local function resetAim(reason)
     Aim.target = nil
     Aim.model = nil
     Aim.part = nil
-    Aim.remainder = Vector2.zero
     Aim.status = reason
 end
 
-local AimWorld = {bodyIndex = nil, rules = nil, mode = "loading", error = nil}
-local function loadAimWorld()
-    local combat = game:GetService("ReplicatedStorage"):FindFirstChild("Combat")
-    if not combat then
-        AimWorld.mode = "standard characters"
-        return
+local function trackAimHumanoid(object)
+    if not object:IsA("Humanoid") then return end
+    local model = object.Parent
+    if model and model:IsA("Model") then
+        local existing = Aim.characters[model]
+        if not existing or existing.humanoid ~= object then Aim.characters[model] = {humanoid = object} end
     end
-    local indexModule = combat:FindFirstChild("BodyIndex")
-    local rulesModule = combat:FindFirstChild("Rules")
-    AimWorld.mode = "RoSiege loading"
-    if not indexModule or not rulesModule then
-        AimWorld.error = "Combat.BodyIndex or Combat.Rules is missing"
-        return
-    end
-    local ok, index, rules = pcall(function()
-        return require(indexModule), require(rulesModule)
-    end)
-    if not running then return end
-    if not ok then AimWorld.error = tostring(index); return end
-    if type(index) ~= "table" or type(index.folder) ~= "function" or type(index.ownerOf) ~= "function"
-        or type(rules) ~= "table" or type(rules.Head) ~= "function" then
-        AimWorld.error = "Combat body/head APIs do not match the reference"
-        return
-    end
-    AimWorld.bodyIndex = index
-    AimWorld.rules = rules
-    AimWorld.mode = "RoSiege bodies"
-    AimWorld.error = nil
+end
+local function untrackAimHumanoid(object)
+    if not object:IsA("Humanoid") then return end
+    local record = Aim.characters[object.Parent]
+    if record and record.humanoid == object then Aim.characters[object.Parent] = nil end
 end
 
-local teamCache = {}
-local function sideMembers(side)
+local function validAimPart(part, model)
+    return typeof(part) == "Instance" and part:IsA("BasePart") and part:IsDescendantOf(model)
+end
+local function aimHead(model)
+    if AimMetadata.rules then
+        local ok, part = pcall(AimMetadata.rules.Head, model)
+        if ok and validAimPart(part, model) then return part end
+    end
+    local part = model:FindFirstChild("Head")
+    if validAimPart(part, model) then return part end
+    local renamed = model:GetAttribute("HN")
+    if type(renamed) == "string" then
+        part = model:FindFirstChild(renamed, true)
+        if validAimPart(part, model) then return part end
+    end
+    local neck = model:FindFirstChild("Neck", true)
+    if neck and neck:IsA("Motor6D") and validAimPart(neck.Part1, model) then return neck.Part1 end
+    return nil
+end
+local function getAimPart(model)
+    if Config.AimBone == "Torso" then
+        for _, name in ipairs({"UpperTorso", "Torso", "HumanoidRootPart"}) do
+            local part = model:FindFirstChild(name)
+            if validAimPart(part, model) then return part end
+        end
+        return nil
+    end
+    return aimHead(model)
+end
+
+local function refreshAimOwners()
+    local players = Players:GetPlayers()
+    local byId, byName = {}, {}
+    for _, player in ipairs(players) do
+        byId[player.UserId] = player
+        byName[player.Name] = player
+        local character = player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if humanoid and not Aim.characters[character] then trackAimHumanoid(humanoid) end
+    end
+    if AimMetadata.bodyIndex then
+        local ok, folder = pcall(AimMetadata.bodyIndex.folder)
+        if ok and typeof(folder) == "Instance" then
+            for _, model in ipairs(folder:GetChildren()) do
+                if model:IsA("Model") then
+                    local humanoid = model:FindFirstChildOfClass("Humanoid")
+                    if humanoid and not Aim.characters[model] then trackAimHumanoid(humanoid) end
+                end
+            end
+        end
+    end
+    for model, record in pairs(Aim.characters) do
+        if not model:IsDescendantOf(Workspace) or record.humanoid.Parent ~= model then
+            Aim.characters[model] = nil
+        else
+            local owner
+            if AimMetadata.bodyIndex then
+                local ok, result = pcall(AimMetadata.bodyIndex.ownerOf, model)
+                if ok and typeof(result) == "Instance" and result:IsA("Player") then owner = result end
+            end
+            owner = owner or Players:GetPlayerFromCharacter(model)
+            local userId = tonumber(model:GetAttribute("UserId") or model:GetAttribute("OwnerUserId"))
+            record.owner = owner or byId[userId] or byName[model.Name]
+            record.ready = true
+        end
+    end
+end
+
+local aimTeamCache = {}
+local function aimTeamMembers(side)
     local raw = Workspace:GetAttribute("OV_T" .. side)
-    local cached = teamCache[side]
+    local cached = aimTeamCache[side]
     if cached and cached.raw == raw then return cached.members end
     local members = {}
     if type(raw) == "string" then
@@ -297,166 +346,101 @@ local function sideMembers(side)
             end
         end
     end
-    teamCache[side] = {raw = raw, members = members}
+    aimTeamCache[side] = {raw = raw, members = members}
     return members
 end
-
-local function localSide()
+local function aimAllies()
     local side = tonumber(LocalPlayer:GetAttribute("OVSide"))
-    if side == 1 or side == 2 then return side end
+    if side == 1 or side == 2 then return aimTeamMembers(side) end
     for candidate = 1, 2 do
-        if sideMembers(candidate)[LocalPlayer.UserId] then return candidate end
+        local members = aimTeamMembers(candidate)
+        if members[LocalPlayer.UserId] then return members end
     end
     return nil
 end
 
-local function liveHumanoid(model)
-    local hum = model:FindFirstChildOfClass("Humanoid")
-    return hum and hum.Health > 0 and hum or nil
-end
-
-local function aimBodies()
-    local bodies = {}
-    local ownBody
-    if AimWorld.bodyIndex then
-        local ok, folder = pcall(AimWorld.bodyIndex.folder)
-        if not ok or typeof(folder) ~= "Instance" then
-            return bodies, nil, "BodyIndex folder unavailable"
-        end
-        local side = localSide()
-        local allies = side and sideMembers(side)
-        for _, model in ipairs(folder:GetChildren()) do
-            if model:IsA("Model") then
-                local ownerOK, owner = pcall(AimWorld.bodyIndex.ownerOf, model)
-                if ownerOK then
-                    if owner == LocalPlayer then
-                        ownBody = model
-                    else
-                        table.insert(bodies, {
-                            model = model, owner = owner,
-                            ally = owner and allies and allies[owner.UserId] == true or false,
-                        })
-                    end
-                end
-            end
-        end
-    elseif AimWorld.mode == "standard characters" then
-        ownBody = LocalPlayer.Character
-        for _, player in ipairs(Players:GetPlayers()) do
-            if player ~= LocalPlayer and player.Character then
-                table.insert(bodies, {
-                    model = player.Character, owner = player,
-                    ally = not player.Neutral and not LocalPlayer.Neutral and player.Team ~= nil
-                        and player.Team == LocalPlayer.Team,
-                })
-            end
-        end
-    else
-        return bodies, nil, AimWorld.error or "Waiting for Combat body/head APIs"
-    end
-    return bodies, ownBody
-end
-
-local function aimHead(model)
-    if AimWorld.rules then
-        local ok, head = pcall(AimWorld.rules.Head, model)
-        if ok and typeof(head) == "Instance" and head:IsA("BasePart") and head:IsDescendantOf(model) then
-            return head
-        end
-    end
-    local head = model:FindFirstChild("Head")
-    if head and head:IsA("BasePart") then return head end
-    return nil
-end
-
-local function getAimPart(model)
-    if Config.AimBone == "Torso" then
-        local torso = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
-        if torso and torso:IsA("BasePart") then return torso end
-    end
-    -- A missing head is a diagnostic condition, never a guess at the root's position.
-    return aimHead(model)
-end
-
--- ESP keeps its existing helper. Aim can also exclude the game's actual local body.
-local function visible(model, part, ownBody)
+-- Also used by the existing ESP visibility coloring.
+local function visible(model, part, ownModels)
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    params.RespectCanCollide = false
     local excluded = {Camera}
     if LocalPlayer.Character then table.insert(excluded, LocalPlayer.Character) end
-    if ownBody and ownBody ~= LocalPlayer.Character then table.insert(excluded, ownBody) end
+    for _, ownModel in ipairs(ownModels or {}) do table.insert(excluded, ownModel) end
     params.FilterDescendantsInstances = excluded
     local hit = Workspace:Raycast(Camera.CFrame.Position, part.Position - Camera.CFrame.Position, params)
     return not hit or hit.Instance:IsDescendantOf(model)
 end
 
-local function aimCandidate(body, ownBody)
-    if not body.model.Parent then return nil, "removed body" end
-    if body.ally then return nil, "teammate" end
-    if not liveHumanoid(body.model) then return nil, "dead body" end
-    local part = getAimPart(body.model)
-    if not part then return nil, "head/torso unavailable" end
-    local point, onScreen = Camera:WorldToViewportPoint(part.Position)
-    if not onScreen or point.Z <= 0 then return nil, "off screen" end
-    local delta = Vector2.new(point.X, point.Y) - origin()
-    local distance = delta.Magnitude
-    if distance > configNumber("AimFOV", 10, 400) then return nil, "outside circle" end
-    if Config.AimWallCheck and not visible(body.model, part, ownBody) then return nil, "obstructed" end
-    return {
-        model = body.model, owner = body.owner, part = part, delta = delta, score = distance,
-        name = body.owner and body.owner.DisplayName or body.model.Name,
-    }
-end
-
-local function selectTarget(ignoreLock)
-    local bodies, ownBody, errorMessage = aimBodies()
-    if errorMessage then Aim.scanSummary = errorMessage; return nil end
-    if ownBody then
-        local hum = ownBody:FindFirstChildOfClass("Humanoid")
-        if hum and hum.Health <= 0 then Aim.scanSummary = "Local fighter is dead"; return nil end
+local function selectTarget()
+    local count, best, locked = 0, nil, nil
+    local ownModels = {}
+    local allies = aimAllies()
+    local combat = game:GetService("ReplicatedStorage"):FindFirstChild("Combat")
+    for model, record in pairs(Aim.characters) do
+        if record.owner == LocalPlayer then table.insert(ownModels, model) end
     end
-    local best, locked, counts = nil, nil, {}
-    local eligible = 0
-    for _, body in ipairs(bodies) do
-        local candidate, reason = aimCandidate(body, ownBody)
-        if candidate then
-            eligible += 1
-            if candidate.model == Aim.model then locked = candidate end
-            if not best or candidate.score < best.score then best = candidate end
-        else
-            counts[reason] = (counts[reason] or 0) + 1
+    for model, record in pairs(Aim.characters) do
+        local owner = record.owner
+        local humanoid = record.humanoid
+        local subject = Camera.CameraSubject
+        local self = owner == LocalPlayer or model == LocalPlayer.Character or model:IsDescendantOf(Camera)
+            or subject and subject.Parent == model
+        if not record.ready or self or not model:IsDescendantOf(Workspace) or humanoid.Parent ~= model or humanoid.Health <= 0 then continue end
+        count += 1
+        local ally = owner and allies and allies[owner.UserId] == true
+        if not combat and not allies and owner then
+            ally = not owner.Neutral and not LocalPlayer.Neutral and owner.Team ~= nil and owner.Team == LocalPlayer.Team
         end
+        if ally then continue end
+        local part = getAimPart(model)
+        if not part then continue end
+        local point, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if not onScreen or point.Z <= 0 then continue end
+        local distance = (Vector2.new(point.X, point.Y) - origin()).Magnitude
+        if distance > configNumber("AimFOV", 10, 400) then continue end
+        if not visible(model, part, ownModels) then continue end
+        local candidate = {model = model, owner = owner, part = part, distance = distance,
+            name = owner and owner.DisplayName or model.Name}
+        if model == Aim.model then locked = candidate end
+        if not best or distance < best.distance then best = candidate end
     end
-    local reasons = {}
-    for reason, count in pairs(counts) do table.insert(reasons, reason .. " " .. count) end
-    table.sort(reasons)
-    Aim.scanSummary = string.format("%d bodies / %d eligible", #bodies, eligible)
-    if #reasons > 0 then Aim.scanSummary ..= "\n" .. table.concat(reasons, ", ") end
-    if locked and not ignoreLock then return locked end
-    return best
+    Aim.count = count
+    return locked or best
 end
 
-local function aimBlend(dt)
-    local smoothing = configNumber("AimSmoothing", 1, 20)
-    return 1 - (1 - 1 / smoothing) ^ math.clamp(dt * 60, 0, 6)
-end
-
-local function acquisitionReport()
-    Camera = Workspace.CurrentCamera
-    if not Camera then return "Camera unavailable" end
-    local candidate = selectTarget(true)
-    return string.format("Blood aim 2.3\nStatus: %s\nModel source: %s\nActivation: %s / %s\nRadius: %.0f px\nSmoothing: %.1f (1 = immediate)\n%s\nCandidate: %s\nResolved part: %s\nLast control method: %s\nAdapter error: %s",
-        Aim.status, AimWorld.mode, Config.AimKeyMode, keyName(Config.AimKey),
-        configNumber("AimFOV", 10, 400), configNumber("AimSmoothing", 1, 20),
-        Aim.scanSummary or "No scan", candidate and candidate.name or "none",
-        candidate and candidate.part.Name or "none", Aim.lastMethod, AimWorld.error or "none")
-end
-
+connect(Workspace.DescendantAdded, trackAimHumanoid)
+connect(Workspace.DescendantRemoving, untrackAimHumanoid)
+task.spawn(function()
+    for index, object in ipairs(Workspace:GetDescendants()) do
+        if not running then return end
+        if object:IsDescendantOf(Workspace) then trackAimHumanoid(object) end
+        if index % 500 == 0 then task.wait() end
+    end
+end)
 task.spawn(function()
     while running do
-        loadAimWorld()
-        if AimWorld.bodyIndex then return end
+        pcall(refreshAimOwners)
+        task.wait(0.5)
+    end
+end)
+task.spawn(function()
+    while running do
+        local combat = game:GetService("ReplicatedStorage"):FindFirstChild("Combat")
+        if combat then
+            local indexModule = combat:FindFirstChild("BodyIndex")
+            local rulesModule = combat:FindFirstChild("Rules")
+            if indexModule then
+                local ok, result = pcall(require, indexModule)
+                if ok and type(result) == "table" and type(result.folder) == "function" and type(result.ownerOf) == "function" then
+                    AimMetadata.bodyIndex = result
+                end
+            end
+            if rulesModule then
+                local ok, result = pcall(require, rulesModule)
+                if ok and type(result) == "table" and type(result.Head) == "function" then AimMetadata.rules = result end
+            end
+        end
+        if not running or AimMetadata.bodyIndex and AimMetadata.rules then return end
         task.wait(5)
     end
 end)
@@ -521,55 +505,35 @@ end)
 connect(UserInputService.WindowFocused, function() RecoilCamera.focused = true end)
 
 local function applyDelta(candidate, dt)
-    local alpha = aimBlend(dt)
-    if alpha <= 0 then return end
-    if not RecoilCamera.active and type(mousemoverel) == "function" then
-        local movement = candidate.delta * alpha + Aim.remainder
-        local dx = math.round(movement.X)
-        local dy = math.round(movement.Y)
-        Aim.remainder = movement - Vector2.new(dx, dy)
-        if dx ~= 0 or dy ~= 0 then mousemoverel(dx, dy) end
-        Aim.lastMethod = "mouse input"
-    else
-        -- Share the existing recoil baseline when it controls the camera.
-        local frame = Camera.CFrame
-        if (candidate.part.Position - frame.Position).Magnitude < 0.001 then return end
-        local _, _, roll = frame:ToEulerAnglesYXZ()
-        local goal = CFrame.lookAt(frame.Position, candidate.part.Position) * CFrame.Angles(0, 0, roll)
-        Camera.CFrame = frame:Lerp(goal, alpha)
-        if RecoilCamera.active then captureRecoilRotation(Camera) end
-        Aim.remainder = Vector2.zero
-        Aim.lastMethod = RecoilCamera.active and "camera + recoil" or "camera fallback"
-    end
+    local frame = Camera.CFrame
+    local targetPosition = candidate.part.Position
+    if (targetPosition - frame.Position).Magnitude < 0.001 then return end
+    local alpha = Config.AimStyle == "Smooth" and 1 - math.exp(-18 * math.clamp(dt, 0, 0.1)) or 1
+    local _, _, roll = frame:ToEulerAnglesYXZ()
+    local goal = CFrame.lookAt(frame.Position, targetPosition) * CFrame.Angles(0, 0, roll)
+    Camera.CFrame = frame:Lerp(goal, alpha)
+    if RecoilCamera.active then captureRecoilRotation(Camera) end
 end
-
 local function updateAim(dt)
     if not Config.AimEnabled then resetAim("Off"); return end
-    if not RecoilCamera.focused then resetAim("Paused — game unfocused"); return end
-    if UserInputService:GetFocusedTextBox() or GuiService.MenuIsOpen then
-        resetAim("Paused — menu or typing")
-        Aim.toggled = false
+    if not RecoilCamera.focused or UserInputService:GetFocusedTextBox() or GuiService.MenuIsOpen then
+        resetAim("Paused")
         return
     end
     if Camera.CameraType == Enum.CameraType.Scriptable then resetAim("Paused — scripted camera"); return end
-    local mode = Config.AimKeyMode
-    local active = mode == "Always" or mode == "Toggle" and Aim.toggled or mode == "Hold" and keyDown(Config.AimKey)
-    if not active then
-        resetAim((mode == "Toggle" and "Press " or "Hold ") .. keyName(Config.AimKey))
-        return
-    end
-    if UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
-        resetAim("Ready — enter first person / lock the mouse")
+    local subject = Camera.CameraSubject
+    if subject and subject:IsA("Humanoid") and subject.Health <= 0 then resetAim("Paused — character is dead"); return end
+    if not keyDown(Config.AimKey) then
+        resetAim("Hold " .. keyName(Config.AimKey))
         return
     end
     local candidate = selectTarget()
-    if not candidate then resetAim(Aim.scanSummary or "Searching"); return end
-    if Aim.model ~= candidate.model then Aim.remainder = Vector2.zero end
+    if not candidate then resetAim("Searching — " .. tostring(Aim.count or 0) .. " live characters"); return end
     Aim.model = candidate.model
     Aim.target = candidate.owner
     Aim.part = candidate.part
-    applyDelta(candidate, math.clamp(dt, 0, 0.1))
-    Aim.status = "Tracking " .. candidate.name .. "\n" .. Aim.lastMethod
+    applyDelta(candidate, dt)
+    Aim.status = "Locked — " .. candidate.name
 end
 
 
@@ -881,13 +845,7 @@ task.spawn(function()
     while running and task.wait(0.5) do pcall(scanSounds) end
 end)
 
-connect(UserInputService.InputBegan, function(input, gp)
-    if gp then return end
-    if Config.AimKeyMode == "Toggle" and (input.KeyCode == Config.AimKey or input.UserInputType == Config.AimKey) then
-        Aim.toggled = not Aim.toggled
-    end
-end)
-connect(UserInputService.WindowFocusReleased, function() Aim.toggled = false; resetAim("Ready") end)
+connect(UserInputService.WindowFocusReleased, function() resetAim("Paused") end)
 connect(Players.PlayerRemoving, function(player)
     destroyESP(player)
     if soundMarkers[player] then soundMarkers[player]:Destroy(); soundMarkers[player] = nil end
@@ -903,7 +861,7 @@ applyBloodTheme()
 
 local Window = Fluent:CreateWindow({
     Title = "Blood",
-    SubTitle = "2.3 | RoSiege aim",
+    SubTitle = "2.4 | fresh aim",
     TabWidth = 160,
     Size = UDim2.fromOffset(580, 460),
     Acrylic = false,                -- blur is a detection vector; off by default
@@ -943,23 +901,19 @@ local function colorpicker(tab, id, title)
     return tab:AddColorpicker(id, {Title=title, Default=Config[id], Callback=function(v) setConfigValue(id, v) end})
 end
 
-Tabs.Aim:AddSection("Aim assist")
-Tabs.Aim:AddToggle("AimEnabled", {Title="Enable aim", Default=Config.AimEnabled, Callback=function(v)
-    setConfigValue("AimEnabled", v); Aim.toggled=false; resetAim(v and "Ready" or "Off")
+Tabs.Aim:AddToggle("AimEnabled", {Title="Enable aim",Default=Config.AimEnabled,Callback=function(value)
+    setConfigValue("AimEnabled",value)
+    resetAim(value and "Ready" or "Off")
 end})
-Tabs.Aim:AddKeybind("AimKey", {Title="Activation key", Default=keyName(Config.AimKey), Mode="Hold", ChangedCallback=function(v)
-    setAimKey(v); Aim.toggled=false; resetAim("Ready")
+Tabs.Aim:AddKeybind("AimKey", {Title="Hold key",Default=keyName(Config.AimKey),Mode="Hold",ChangedCallback=function(value)
+    setAimKey(value)
+    resetAim("Ready")
 end})
-Tabs.Aim:AddDropdown("AimKeyMode", {Title="Activation", Values={"Hold","Toggle","Always"}, Default=table.find({"Hold","Toggle","Always"},Config.AimKeyMode) or 1, Callback=function(v)
-    setConfigValue("AimKeyMode",v); Aim.toggled=false; resetAim("Ready")
-end})
-local aimStatus = Tabs.Aim:AddParagraph({Title="Status", Content="Off"})
-Tabs.Aim:AddSection("Tracking")
 slider(Tabs.Aim,"AimFOV","Aim radius (pixels)",10,400)
-slider(Tabs.Aim,"AimSmoothing","Smoothing (1 = immediate)",1,20,1)
+dropdown(Tabs.Aim,"AimStyle","Aim style",{"Snap","Smooth"})
 dropdown(Tabs.Aim,"AimBone","Aim point",{"Head","Torso"})
-toggle(Tabs.Aim,"AimWallCheck","Visible targets only")
 toggle(Tabs.Aim,"AimShowFOV","Show aim circle")
+local aimStatus=Tabs.Aim:AddParagraph({Title="Status",Content="Off"})
 
 Tabs.Recoil:AddSection("Camera recoil control")
 Tabs.Recoil:AddToggle("AimUseRCS", {Title="Enable recoil control",Default=Config.AimUseRCS,Callback=function(v)
@@ -999,21 +953,6 @@ Tabs.ESP:AddSection("Sound ESP")
 Tabs.ESP:AddToggle("SoundEspEnabled", { Title="Enable Sound ESP", Default=Config.SoundEspEnabled, Callback=function(v) setConfigValue("SoundEspEnabled", v) end })
 Tabs.ESP:AddSlider("SoundEspMaxDist", { Title="Max Distance", Default=Config.SoundEspMaxDist, Min=50, Max=1000, Rounding=0, Callback=function(v) setConfigValue("SoundEspMaxDist", v) end })
 Tabs.ESP:AddSlider("SoundEspVolume", { Title="Volume", Default=Config.SoundEspVolume, Min=0.1, Max=5, Rounding=1, Callback=function(v) setConfigValue("SoundEspVolume", v) end })
-
-Tabs.Config:AddButton({Title="Copy target acquisition report",Callback=function()
-    local ok,report=pcall(acquisitionReport)
-    if not ok then report="Aim diagnostic error: " .. tostring(report) end
-    warn("[Blood aim check] " .. report)
-    if setclipboard then pcall(setclipboard,report) end
-    Fluent:Notify({Title="Target acquisition",Content=report,Duration=20})
-end})
-
-Tabs.Config:AddButton({Title="Reset aim settings",Callback=function()
-    for key,value in pairs(DefaultConfig) do
-        if key:match("^Aim") and key~="AimUseRCS" and key~="AimRCSStrength" then Config[key]=value end
-    end
-    syncOptions(); notify("Aim defaults restored.")
-end})
 
 -- CONFIG TAB
 Tabs.Config:AddSection("Configs")
@@ -1074,7 +1013,7 @@ syncOptions = function()
             end)
         end
     end
-    Aim.toggled = false; resetAim("Ready")
+    resetAim("Ready")
 end
 Tabs.Config:AddButton({Title="Reset all settings", Callback=function()
     Config = table.clone(DefaultConfig); syncOptions(); notify("Settings reset.")
@@ -1099,5 +1038,5 @@ end
 environment.BloodUnload = unload
 Tabs.Config:AddButton({Title="Unload Blood", Callback=unload})
 Window:SelectTab(1)
-notify("Blood 2.3 loaded. Aim uses RoSiege body/head lookup. Diagnostics and aim reset are in Config.")
+notify("Blood 2.4 loaded. Enable Aim and hold your selected key. Aim style defaults to Snap.")
 if not Drawing then notify("Drawing API unavailable: FOV, boxes, bars and tracers need Drawing support. Chams and sound markers remain available.") end
